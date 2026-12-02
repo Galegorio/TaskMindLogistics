@@ -15,8 +15,8 @@ DATA = Path(__file__).resolve().parent.parent / "data"
 ORDER = {"id": "P1", "title": "t", "priority": 3, "created_at": 0, "deadline": 500, "weight": 2, "destination": "B"}
 
 
-def client(tmp_path):
-    s = Settings(db_path=tmp_path / "api.db", data_dir=DATA, log_level="WARNING", log_json=False, urgent_window_minutes=30)
+def client(tmp_path, window=30):
+    s = Settings(db_path=tmp_path / "api.db", data_dir=DATA, log_level="WARNING", log_json=False, urgent_window_minutes=window)
     c = TestClient(create_app(s))
     assert c.post("/orders", json=ORDER).status_code == 201
     assert c.post("/couriers", json={"id": "D1", "location": "A", "capacity": 10}).status_code == 201
@@ -53,3 +53,64 @@ def test_route_and_rank(tmp_path):
     assert c.get("/route", params={"origin": "A", "destination": "H"}).json()["found"] is False
     assert c.get("/route", params={"origin": "A", "destination": "ZZ"}).status_code == 404
     assert [x["order"]["id"] for x in c.get("/rank", params={"current_time": 0}).json()] == ["P1"]
+
+
+# ------------------------------------------------------------------ revisão: contratos HTTP
+def test_health_is_liveness_and_ready_checks_the_database(tmp_path):
+    c = client(tmp_path)
+    assert c.get("/health").json() == {"status": "ok"}
+    assert c.get("/ready").json() == {"status": "ready"}
+    c.app.state.repo._path = str(tmp_path)           # um diretório não abre como banco
+    assert c.get("/health").status_code == 200       # liveness não toca no banco
+    r = c.get("/ready")
+    assert r.status_code == 503 and r.json()["error"] == "DatabaseUnavailableError"
+
+
+def test_courier_response_is_the_validated_object_not_the_raw_body(tmp_path):
+    c = client(tmp_path)
+    r = c.post("/couriers", json={"id": "D9", "location": "A", "capacity": 10})
+    assert r.status_code == 201
+    assert r.json() == {"id": "D9", "location": "A", "capacity": 10, "available_at": 0, "active": True}
+    r = c.post("/couriers", json={"id": "D8", "location": "A", "capacity": 10, "extra": 1})
+    assert r.status_code == 422 and "extra" in r.json()["message"]
+
+
+def test_plan_is_a_dry_run_and_does_not_persist(tmp_path):
+    c = client(tmp_path)
+    r = c.post("/plan", params={"current_time": 0})
+    assert r.status_code == 200 and r.json()["dry_run"] is True and len(r.json()["assignments"]) == 1
+    assert c.get("/orders").json()[0]["status"] == "pending"
+    assert [e for e in c.get("/audit").json() if e["event"] == "ORDER_ASSIGNED"] == []
+    assert c.post("/plan", params={"current_time": "nan"}).status_code == 422
+
+
+def test_plan_commit_persists_and_is_idempotent(tmp_path):
+    c = client(tmp_path)
+    h = {"Idempotency-Key": "plan-1"}
+    first = c.post("/plan/commit", json={"current_time": 0}, headers=h).json()
+    assert first["dry_run"] is False and [x["outcome"] for x in first["results"]] == ["assigned"]
+    assert c.get("/orders").json()[0]["status"] == "assigned"
+    again = c.post("/plan/commit", json={"current_time": 0}, headers=h).json()
+    assert [x["outcome"] for x in again["results"]] != ["assigned"] or again["plan"]["assignments"] == []
+    assert len([e for e in c.get("/audit").json() if e["event"] == "ORDER_ASSIGNED"]) == 1
+    assert c.post("/plan/commit", json={"current_time": 0}).status_code == 422          # sem Idempotency-Key
+    assert c.post("/plan/commit", json={}, headers=h).status_code == 422                # sem current_time
+
+
+def test_urgent_window_setting_reaches_the_rank_endpoint(tmp_path):
+    def first_in_rank(window):
+        c = client(tmp_path / f"w{window}", window)
+        c.post("/orders", json={"id": "A", "title": "x", "priority": 1, "created_at": 0, "deadline": 50, "weight": 1, "destination": "B"})
+        c.post("/orders", json={"id": "B", "title": "x", "priority": 5, "created_at": 0, "deadline": 200, "weight": 1, "destination": "B"})
+        return c.get("/rank", params={"current_time": 0}).json()[0]["order"]["id"]
+    (tmp_path / "w30").mkdir()
+    (tmp_path / "w60").mkdir()
+    assert first_in_rank(30) == "B" and first_in_rank(60) == "A"
+
+
+def test_simulate_validates_the_body(tmp_path):
+    c = client(tmp_path)
+    assert c.post("/simulate", json={"events": []}).status_code == 200
+    assert "fingerprint" in c.post("/simulate", json={"events": [], "start_time": 0}).json()
+    for bad in ({"events": "x"}, {"evento": []}, {"events": [{"id": "E1"}]}, {"start_time": "0"}):
+        assert c.post("/simulate", json=bad).status_code == 422

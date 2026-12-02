@@ -23,11 +23,12 @@ roda sem ele.
 | `domain/models.py` | `Order`, `Courier`, `Graph`, estados e transições, invariantes | validação na construção; `with_status` |
 | `services/prioritization.py` | fila de pedidos elegíveis | `sorted` com chave composta, O(n log n) |
 | `services/dependencies.py` | validação do grafo de dependências, bloqueios | Kahn iterativo, O(V+E) |
-| `services/routing.py` | menor caminho | Dijkstra com `heapq`, parada antecipada |
+| `services/routing.py` | menor caminho | Dijkstra com `heapq`, parada antecipada; `RouteCache` adaptativo (Dijkstra por origem a partir do 2º destino) |
 | `services/assignment.py` | distribuição de pedidos | heurística gulosa (limitações no README) |
 | `services/simulation.py` | eventos e replanejamento | simulação determinística, `fingerprint` |
 | `repositories/orders.py` | persistência, idempotência, auditoria | `BEGIN IMMEDIATE`, update condicional, UNIQUE |
-| `config.py` / `logging_config.py` | configuração por ambiente, logs JSON | variáveis `TASKMIND_*` |
+| `config.py` / `logging_config.py` | configuração por ambiente (validada, com `ConfigurationError`), logs JSON | variáveis `TASKMIND_*` |
+| `domain/validation.py` | números finitos para relógio, janela de urgência e horários de eventos | `ensure_finite_number` |
 
 ## Fluxo de uma atribuição
 
@@ -48,4 +49,6 @@ A tabela completa de transições e as invariantes estão no README, seção "Mo
 - **Mudança de status por um único caminho** (`with_status`), para que nenhuma camada viole a máquina de estados.
 - **Idempotência na mesma transação do efeito**, evitando a janela "efeito aplicado, chave não salva".
 - **Falhas de regra não consomem a chave de idempotência**; o cliente pode corrigir e reenviar.
+- **Configuração validada e propagada**: `TASKMIND_URGENT_WINDOW` chega a ranking, atribuição, simulação, CLI e API (antes era lida e ignorada).
+- **Otimizar só depois de medir**: o cache de rotas acertava 12%; com o Dijkstra por origem a atribuição ficou 5,3× mais rápida, com resultados provadamente idênticos.
 - **Heurística gulosa assumida como limitação**, não como defeito: o ótimo global é NP-difícil.

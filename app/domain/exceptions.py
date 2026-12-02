@@ -87,3 +87,15 @@ class CapacityExceededError(TaskMindError):
 
 class IdempotencyConflictError(TaskMindError):
     """Mesma chave de idempotência reutilizada com parâmetros diferentes."""
+
+
+class ConfigurationError(ValidationError):
+    """Configuração (variável de ambiente ou parâmetro de inicialização) inválida."""
+
+
+class DatabaseUnavailableError(TaskMindError):
+    """O banco de dados não respondeu a uma verificação de conectividade."""
+
+
+class SchemaMigrationError(TaskMindError):
+    """Banco existente não pôde ser atualizado para o esquema atual sem perder consistência."""

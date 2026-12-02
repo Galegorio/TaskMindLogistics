@@ -1,32 +1,49 @@
 """Interface REST (FastAPI). Opcional: o núcleo do sistema não depende de FastAPI.
 
 Execução:  uvicorn app.api:create_app --factory --reload
+
+Contratos importantes:
+* ``GET /health``  -> liveness: o processo responde (não toca no banco).
+* ``GET /ready``   -> readiness: o banco SQLite responde (503 se não).
+* ``POST /plan``   -> DRY-RUN: calcula a distribuição, NÃO grava nada (``"dry_run": true``).
+* ``POST /plan/commit`` -> calcula e confirma via ``process_order`` (idempotente, exige ``Idempotency-Key``).
 """
 from __future__ import annotations
 
+from dataclasses import asdict
 from typing import Any, Optional
 
 from app.config import Settings
 from app.domain.exceptions import (AlreadyAssignedError, CapacityExceededError, ConcurrentModificationError,
-                                   CourierUnavailableError, DuplicateOrderError, IdempotencyConflictError,
-                                   InvalidTransitionError, OrderBlockedError, TaskMindError, UnknownCourierError,
-                                   UnknownLocationError, UnknownOrderError, ValidationError)
+                                   CourierUnavailableError, DatabaseUnavailableError, DuplicateOrderError,
+                                   IdempotencyConflictError, InvalidTransitionError, OrderBlockedError,
+                                   TaskMindError, UnknownCourierError, UnknownLocationError, UnknownOrderError,
+                                   ValidationError)
 from app.domain.models import Courier, Order, OrderStatus
+from app.domain.validation import ensure_finite_number
 from app.logging_config import configure_logging
 from app.repositories.files import load_graph
 from app.repositories.orders import OrderRepository
+from app.services.assignment import AssignmentPlan, assign_orders
 from app.services.prioritization import explain_rank, rank_orders
 from app.services.routing import shortest_path
-from app.services.simulation import simulate
-from app.services.assignment import assign_orders
+from app.services.simulation import SimulationRequest, simulate
 
 #: Mapeamento exceção -> HTTP. A primeira correspondência vence (subclasses antes das bases).
 _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (UnknownOrderError, 404), (UnknownCourierError, 404), (UnknownLocationError, 404),
     (DuplicateOrderError, 409), (AlreadyAssignedError, 409), (ConcurrentModificationError, 409),
     (InvalidTransitionError, 409), (IdempotencyConflictError, 409), (CapacityExceededError, 409),
-    (OrderBlockedError, 409), (CourierUnavailableError, 409), (ValidationError, 422), (TaskMindError, 400),
+    (OrderBlockedError, 409), (CourierUnavailableError, 409), (DatabaseUnavailableError, 503),
+    (ValidationError, 422), (TaskMindError, 400),
 ]
+
+
+def _plan_body(plan: AssignmentPlan) -> dict[str, Any]:
+    return {"assignments": [asdict(a) for a in plan.assignments],
+            "unassigned": [asdict(u) for u in plan.unassigned],
+            "blocked": {k: list(v) for k, v in plan.blocked.items()},
+            "at_risk": [a.order_id for a in plan.at_risk]}
 
 
 def create_app(settings: Optional[Settings] = None) -> Any:
@@ -37,7 +54,9 @@ def create_app(settings: Optional[Settings] = None) -> Any:
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level, settings.log_json)
     repo = OrderRepository(settings.db_path)
+    window = settings.urgent_window_minutes
     app = FastAPI(title="TaskMind Logistics", version="1.0.0")
+    app.state.repo = repo
 
     def graph():
         return load_graph(settings.data_dir / "map.json")
@@ -49,7 +68,14 @@ def create_app(settings: Optional[Settings] = None) -> Any:
 
     @app.get("/health")
     def health() -> dict[str, str]:
+        """Liveness: o processo está de pé."""
         return {"status": "ok"}
+
+    @app.get("/ready")
+    def ready() -> dict[str, str]:
+        """Readiness: o banco responde. 503 (DatabaseUnavailableError) caso contrário."""
+        repo.ping()
+        return {"status": "ready"}
 
     @app.post("/orders", status_code=201)
     def create_order(body: dict = Body(...)) -> dict:
@@ -65,12 +91,12 @@ def create_app(settings: Optional[Settings] = None) -> Any:
     def create_courier(body: dict = Body(...)) -> dict:
         courier = Courier.from_dict(body)
         repo.add_courier(courier)
-        return body
+        return courier.to_dict()  # o que foi validado e gravado, não o corpo recebido
 
     @app.get("/rank")
     def rank(current_time: float) -> list[dict]:
-        return [{"order": o.to_dict(), "why": explain_rank(o, current_time)}
-                for o in rank_orders(repo.list_orders(), current_time)]
+        return [{"order": o.to_dict(), "why": explain_rank(o, current_time, window)}
+                for o in rank_orders(repo.list_orders(), current_time, window)]
 
     @app.get("/route")
     def route(origin: str, destination: str) -> dict:
@@ -79,9 +105,22 @@ def create_app(settings: Optional[Settings] = None) -> Any:
 
     @app.post("/plan")
     def plan(current_time: float) -> dict:
-        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), current_time)
-        return {"assignments": [a.__dict__ for a in p.assignments], "unassigned": [u.__dict__ for u in p.unassigned],
-                "blocked": {k: list(v) for k, v in p.blocked.items()}}
+        """DRY-RUN: calcula a distribuição e devolve o plano, sem gravar nada."""
+        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), current_time, urgent_window=window)
+        return {"dry_run": True, **_plan_body(p)}
+
+    @app.post("/plan/commit")
+    def plan_commit(body: dict = Body(...), idempotency_key: Optional[str] = Header(None)) -> dict:
+        """Calcula e CONFIRMA o plano. Corpo: ``{"current_time": 100}``; cabeçalho ``Idempotency-Key`` obrigatório.
+
+        Cada atribuição é atômica e idempotente; o plano inteiro não é (veja ``OrderRepository.commit_plan``).
+        """
+        if not idempotency_key:
+            raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        now = ensure_finite_number(body.get("current_time"), "current_time")
+        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), now, urgent_window=window)
+        results = repo.commit_plan([(a.order_id, a.courier_id) for a in p.assignments], idempotency_key)
+        return {"dry_run": False, "plan": _plan_body(p), "results": results}
 
     @app.post("/orders/{order_id}/assign")
     def assign(order_id: str, body: dict = Body(...), idempotency_key: Optional[str] = Header(None)) -> dict:
@@ -104,8 +143,9 @@ def create_app(settings: Optional[Settings] = None) -> Any:
 
     @app.post("/simulate")
     def run_simulation(body: dict = Body(...)) -> dict:
-        result = simulate(repo.list_orders(), repo.list_couriers(), graph(), body.get("events", []),
-                          body.get("start_time", 0))
+        """Corpo: ``{"events": [...], "start_time": 0}``. A estrutura inteira é validada antes de simular."""
+        req = SimulationRequest.from_dict(body)
+        result = simulate(repo.list_orders(), repo.list_couriers(), graph(), req.events, req.start_time, window)
         return {"history": result.history, "at_risk": result.at_risk, "fingerprint": result.fingerprint(),
                 "orders": {k: v.to_dict() for k, v in result.orders.items()}}
 

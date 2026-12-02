@@ -118,3 +118,34 @@ def test_matches_independent_oracle_on_random_data():
                                      deadline=created + rng.randint(0, 150)))
         expected = sorted(orders, key=cmp_to_key(lambda a, b: _cmp(a, b, now)))
         assert ids(rank_orders(orders, now)) == ids(expected)
+
+
+# ----------------------------------------------------------------------------------- validação e janela (revisão)
+@pytest.mark.parametrize("bad", [None, "10", float("nan"), float("inf"), float("-inf"), True])
+def test_invalid_current_time_is_rejected_instead_of_crashing_or_misordering(bad):
+    from app.domain.exceptions import ValidationError
+    with pytest.raises(ValidationError, match="current_time"):
+        rank_orders([make_order("A")], bad)
+    with pytest.raises(ValidationError, match="current_time"):
+        explain_rank(make_order("A"), bad)
+
+
+@pytest.mark.parametrize("bad", [None, float("nan"), -1, float("inf"), True])
+def test_invalid_urgent_window_is_rejected(bad):
+    from app.domain.exceptions import ValidationError
+    with pytest.raises(ValidationError, match="urgent_window"):
+        rank_orders([make_order("A")], 0, urgent_window=bad)
+
+
+def test_urgent_window_changes_the_ranking():
+    low_soon = make_order("A", priority=1, deadline=50)
+    high_late = make_order("B", priority=5, deadline=200)
+    assert ids(rank_orders([low_soon, high_late], 0, urgent_window=30)) == ["B", "A"]
+    assert ids(rank_orders([low_soon, high_late], 0, urgent_window=50)) == ["A", "B"]    # limite inclusivo
+    assert ids(rank_orders([low_soon, high_late], 0, urgent_window=60)) == ["A", "B"]
+
+
+def test_window_zero_only_makes_overdue_or_due_now_urgent():
+    due_now = make_order("N", priority=1, deadline=10)
+    soon = make_order("S", priority=5, deadline=11)
+    assert ids(rank_orders([soon, due_now], 10, urgent_window=0)) == ["N", "S"]

@@ -296,3 +296,92 @@ def test_blocked_order_can_be_assigned_once_dependencies_are_delivered(repo):
     repo.transition("P1", S.DELIVERED)
     assert repo.process_order("PB", "D2", "y").status == "assigned"
     assert repo.get_order("PB").status is S.ASSIGNED and repo.get_order("PB").assigned_to == "D2"
+
+
+# ------------------------------------------------------------------ revisão: ping, commit_plan e migração
+def test_ping_ok_and_failure_is_reported_as_domain_error(repo, tmp_path):
+    from app.domain.exceptions import DatabaseUnavailableError
+    repo.ping()
+    broken = OrderRepository(tmp_path / "b.db")
+    broken._path = str(tmp_path)          # um diretório não pode ser aberto como banco
+    with pytest.raises(DatabaseUnavailableError, match="indisponível"):
+        broken.ping()
+
+
+def test_commit_plan_assigns_each_order_and_is_idempotent(repo):
+    seed(repo)
+    repo.add_order(make_order("P2"))
+    first = repo.commit_plan([("P1", "D1"), ("P2", "D2")], "plan-1")
+    assert [r["outcome"] for r in first] == ["assigned", "assigned"]
+    assert repo.assignments() == {"P1": "D1", "P2": "D2"}
+    again = repo.commit_plan([("P1", "D1"), ("P2", "D2")], "plan-1")
+    assert [r["outcome"] for r in again] == ["replayed", "replayed"]
+    assert len(events(repo, "ORDER_ASSIGNED", "P1")) == 1
+
+
+def test_commit_plan_reports_rejections_without_stopping_the_rest(repo):
+    seed(repo)
+    repo.add_order(make_order("P2"))
+    repo.transition("P1", S.CANCELLED)                     # cancelado depois do planejamento
+    results = repo.commit_plan([("P1", "D1"), ("P2", "D1")], "plan-2")
+    assert results[0]["outcome"] == "rejected" and results[0]["error"] == "InvalidTransitionError"
+    assert results[1]["outcome"] == "assigned"
+    assert repo.assignments() == {"P2": "D1"}
+
+
+def test_commit_plan_reusing_a_key_for_a_different_plan_is_flagged(repo):
+    seed(repo)
+    repo.commit_plan([("P1", "D1")], "k")
+    other = repo.commit_plan([("P1", "D2")], "k")
+    assert other[0]["outcome"] == "rejected" and other[0]["error"] == "IdempotencyConflictError"
+    assert repo.assignments() == {"P1": "D1"}
+    with pytest.raises(ValidationError):
+        repo.commit_plan([("P1", "D1")], " ")
+
+
+def _legacy_db(path, extra_orders=()):
+    """Cria um banco no esquema ANTIGO (sem o CHECK de status x assigned_to)."""
+    from app.repositories import orders as mod
+    check = ("    CHECK ((status IN ('assigned','in_transit') AND assigned_to IS NOT NULL)\n"
+             "        OR (status IN ('pending','blocked','cancelled') AND assigned_to IS NULL)\n"
+             "        OR status = 'delivered')\n")
+    legacy = mod._SCHEMA.replace("    assigned_to TEXT,\n" + check, "    assigned_to TEXT\n", 1)
+    assert legacy != mod._SCHEMA and "assigned_to IS NOT NULL" not in legacy
+    conn = sqlite3.connect(path)
+    conn.executescript(legacy)
+    conn.execute("INSERT INTO couriers VALUES ('D1','A',10,0,1)")
+    rows = [("P1", "pending", None), ("P2", "assigned", "D1"), ("P3", "delivered", "D1")] + list(extra_orders)
+    for oid, status, courier in rows:
+        conn.execute("INSERT INTO orders VALUES (?,?,3,0,100,1,'B','[]',?,?)", (oid, "t", status, courier))
+    conn.execute("INSERT INTO assignments VALUES ('P2','D1','k')")
+    conn.commit()
+    conn.close()
+
+
+def test_legacy_database_is_migrated_keeping_data_and_gaining_the_check(tmp_path):
+    path = tmp_path / "old.db"
+    _legacy_db(path)
+    repo = OrderRepository(path)                                           # migra ao abrir
+    assert [o.id for o in repo.list_orders()] == ["P1", "P2", "P3"]
+    assert repo.assignments() == {"P2": "D1"} and repo.get_order("P2").assigned_to == "D1"
+    conn = sqlite3.connect(path)
+    with pytest.raises(sqlite3.IntegrityError):
+        conn.execute("UPDATE orders SET status='assigned' WHERE id='P1'")  # o CHECK agora existe
+    assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE name='orders_new'").fetchone()[0] == 0
+    conn.close()
+    assert repo.process_order("P1", "D1", "novo").status == "assigned"      # o banco migrado funciona
+    OrderRepository(path)                                                   # reabrir é um no-op
+
+
+def test_legacy_database_with_inconsistent_rows_is_not_touched(tmp_path):
+    from app.domain.exceptions import SchemaMigrationError
+    path = tmp_path / "bad.db"
+    _legacy_db(path, extra_orders=[("BAD1", "assigned", None), ("BAD2", "pending", "D1")])
+    with pytest.raises(SchemaMigrationError, match=r"BAD1.*BAD2|BAD2.*BAD1"):
+        OrderRepository(path)
+    conn = sqlite3.connect(path)
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='orders'").fetchone()[0]
+    assert "assigned_to IS NOT NULL" not in sql                             # esquema antigo intacto
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 5   # nenhum dado perdido
+    conn.close()

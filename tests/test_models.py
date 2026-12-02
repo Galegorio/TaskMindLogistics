@@ -288,3 +288,10 @@ def test_random_walks_over_the_state_machine_respect_transitions_and_invariants(
         # estados finais nunca voltam atrás
     for final in (S.DELIVERED, S.CANCELLED):
         assert ALLOWED_TRANSITIONS[final] == frozenset()
+
+
+def test_courier_to_dict_returns_validated_values_with_defaults():
+    c = Courier.from_dict({"id": "D1", "location": "A", "capacity": 5})
+    assert c.to_dict() == {"id": "D1", "location": "A", "capacity": 5, "available_at": 0, "active": True}
+    assert Courier.from_dict(c.to_dict()) == c
+    assert json.dumps(c.to_dict())

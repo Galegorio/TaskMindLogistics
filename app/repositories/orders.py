@@ -19,19 +19,19 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from app.domain.exceptions import (AlreadyAssignedError, CapacityExceededError, ConcurrentModificationError,
                                    CourierUnavailableError, DuplicateOrderError, IdempotencyConflictError,
-                                   OrderBlockedError, TaskMindError, UnknownCourierError, UnknownOrderError,
-                                   ValidationError)
+                                   DatabaseUnavailableError, OrderBlockedError, SchemaMigrationError,
+                                   TaskMindError, UnknownCourierError, UnknownOrderError, ValidationError)
 from app.domain.models import Courier, Order, OrderStatus, ensure_transition
 from app.logging_config import log_event
 
 log = logging.getLogger(__name__)
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS orders (
+_ORDERS_DDL = """
+CREATE TABLE IF NOT EXISTS {name} (
     id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
     priority INTEGER NOT NULL CHECK (priority BETWEEN 1 AND 5),
@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS orders (
         OR (status IN ('pending','blocked','cancelled') AND assigned_to IS NULL)
         OR status = 'delivered')
 );
+"""
+
+_SCHEMA = _ORDERS_DDL.format(name="orders") + """
 CREATE TABLE IF NOT EXISTS couriers (
     id TEXT PRIMARY KEY,
     location TEXT NOT NULL,
@@ -75,6 +78,11 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 """
 
+_CHECK_MARK = "assigned_to IS NOT NULL"  # presente no CREATE TABLE somente a partir do esquema com o CHECK
+_INVARIANT_SQL = ("((status IN ('assigned','in_transit') AND assigned_to IS NOT NULL) "
+                  "OR (status IN ('pending','blocked','cancelled') AND assigned_to IS NULL) OR status = 'delivered')")
+_ORDER_COLUMNS = "id,title,priority,created_at,deadline,weight,destination,dependencies,status,assigned_to"
+
 #: Gancho de injeção de falhas (apenas testes): ``hook(stage, conn)`` é chamado dentro da transação.
 FaultHook = Callable[[str, sqlite3.Connection], None]
 
@@ -101,10 +109,64 @@ class OrderRepository:
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
+            self._migrate_orders_check(conn)
         finally:
             conn.close()
 
     # ---------------------------------------------------------------- infraestrutura
+    def _migrate_orders_check(self, conn: sqlite3.Connection) -> None:
+        """Atualiza um banco criado ANTES do CHECK (status x assigned_to).
+
+        SQLite não permite adicionar CHECK a uma tabela existente; o procedimento oficial é reconstruir a tabela
+        (``foreign_keys=OFF``, tabela nova, cópia, ``DROP``, ``RENAME``). Antes disso os dados são verificados:
+        se houver pedidos que violam a regra, a migração é RECUSADA, nada é alterado e os IDs são listados.
+        """
+        def current_sql() -> str:
+            row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='orders'").fetchone()
+            return row[0] if row else ""
+
+        if _CHECK_MARK in current_sql():
+            return
+        conn.execute("PRAGMA foreign_keys=OFF")
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if _CHECK_MARK in current_sql():  # outro processo migrou enquanto esperávamos o lock
+                    conn.execute("COMMIT")
+                    return
+                bad = [r[0] for r in conn.execute(f"SELECT id FROM orders WHERE NOT {_INVARIANT_SQL} ORDER BY rowid")]
+                if bad:
+                    raise SchemaMigrationError(
+                        f"banco existente tem {len(bad)} pedido(s) inconsistentes (status assigned/in_transit sem "
+                        f"entregador, ou pending/blocked/cancelled com entregador): {bad[:10]}"
+                        f"{'...' if len(bad) > 10 else ''}. Corrija-os e abra o banco de novo; nada foi alterado.")
+                conn.execute("DROP TABLE IF EXISTS orders_new")
+                conn.execute(_ORDERS_DDL.format(name="orders_new"))
+                conn.execute(f"INSERT INTO orders_new({_ORDER_COLUMNS}) SELECT {_ORDER_COLUMNS} FROM orders")
+                conn.execute("DROP TABLE orders")
+                conn.execute("ALTER TABLE orders_new RENAME TO orders")
+                if conn.execute("PRAGMA foreign_key_check").fetchall():
+                    raise SchemaMigrationError("migração desfeita: referências inválidas após reconstruir a tabela orders")
+                conn.execute("COMMIT")
+                log_event(log, "schema_migrated", table="orders", change="check_status_assigned_to")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.execute("PRAGMA foreign_keys=ON")
+
+    def ping(self) -> None:
+        """Verifica a conectividade com o banco (``SELECT 1``). Falha: ``DatabaseUnavailableError``."""
+        try:
+            conn = self._connect()
+            try:
+                conn.execute("SELECT 1").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            raise DatabaseUnavailableError(f"banco indisponível: {exc}") from exc
+
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, timeout=30.0, isolation_level=None)  # autocommit; transações manuais
         conn.row_factory = sqlite3.Row
@@ -274,6 +336,26 @@ class OrderRepository:
         except Exception as exc:
             self._audit_rejection(exc, order_id, courier_id, idempotency_key)
             raise
+
+    def commit_plan(self, assignments: Iterable[tuple[str, str]], idempotency_key: str) -> list[dict[str, Any]]:
+        """Confirma um plano de distribuição: ``(order_id, courier_id)`` -> ``process_order`` por pedido.
+
+        Cada atribuição é atômica e idempotente (chave derivada ``<chave>:<order_id>``), mas o plano como um todo
+        NÃO é atômico: se um pedido for rejeitado (ex.: cancelado depois do planejamento) os demais continuam, e o
+        resultado informa o desfecho de cada um. Reenviar a mesma chave é seguro (repete sem duplicar).
+        """
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
+        results: list[dict[str, Any]] = []
+        for order_id, courier_id in assignments:
+            try:
+                r = self.process_order(order_id, courier_id, f"{idempotency_key}:{order_id}")
+                outcome = "replayed" if r.replayed else "assigned"
+                results.append({"order_id": order_id, "courier_id": courier_id, "outcome": outcome})
+            except TaskMindError as exc:
+                results.append({"order_id": order_id, "courier_id": courier_id, "outcome": "rejected",
+                                "error": type(exc).__name__, "message": str(exc)})
+        return results
 
     def _process_locked(self, conn: sqlite3.Connection, order_id: str, courier_id: str, key: str) -> ProcessResult:
         saved = conn.execute("SELECT * FROM idempotency_keys WHERE key=?", (key,)).fetchone()

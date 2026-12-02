@@ -72,8 +72,18 @@ class CountingGraph(Graph):
         return super().neighbors(node)
 
 
+def environment() -> str:
+    """Condições da medição: os números só são comparáveis entre execuções com o mesmo ambiente."""
+    import os
+    import platform
+    return (f"Python {platform.python_version()} ({platform.python_implementation()}) | {platform.platform()} | "
+            f"{os.cpu_count()} CPU(s) | máquina {platform.machine()}")
+
+
 def main() -> None:
     print("== Estresse TaskMind ==")
+    print("Ambiente:", environment())
+    print("Parâmetros: sementes fixas (1, 2, 3, 4, 8); tempos = 1 execução; memória = pico do tracemalloc em outra execução")
     o10k = orders(10_000)
     measure("rank_orders: 10.000 pedidos", lambda: rank_orders(o10k, 200))
     measure("validate_dependencies: 10.000 pedidos, ~30.000 arestas", lambda: validate_dependencies(orders(10_000, deps=True)),
@@ -118,8 +128,9 @@ def main() -> None:
     prof.disable()
     st = pstats.Stats(prof)
     total = st.total_tt
-    dj = sum(v[3] for k, v in st.stats.items() if k[2] == "shortest_path")
-    print(f"    -> Dijkstra (shortest_path) = {dj / total:.0%} do tempo; {len(cache._memo)} rotas distintas calculadas")
+    dj = sum(v[3] for k, v in st.stats.items() if k[2] in ("shortest_path", "_single_source"))
+    print(f"    -> Dijkstra (ponto a ponto + por origem) = {dj / total:.0%} do tempo; {cache.misses} rotas distintas, {cache.tree_runs} árvores por origem; "
+          f"cache: {cache.hits} acertos / {cache.misses} falhas (taxa de acerto {cache.hit_rate:.0%})")
 
     ev_rng = random.Random(8)
     o200 = orders(200, seed=3)

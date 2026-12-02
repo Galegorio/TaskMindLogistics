@@ -212,6 +212,10 @@ class Courier:
         if not isinstance(self.active, bool):
             raise ValidationError(f"{ctx}: 'active' deve ser booleano (recebido {self.active!r})")
 
+    def to_dict(self) -> dict[str, Any]:
+        """Serializa para um dicionário compatível com JSON (inclui os valores padrão efetivos)."""
+        return asdict(self)
+
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Courier":
         """Constrói e valida um entregador a partir de um dicionário JSON (campos desconhecidos são rejeitados)."""

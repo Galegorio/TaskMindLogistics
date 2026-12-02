@@ -21,6 +21,7 @@ from typing import Iterable, Optional
 
 from app.domain.exceptions import ValidationError
 from app.domain.models import COMMITTED_STATUSES, Courier, Order, OrderStatus, with_status
+from app.config import DEFAULT_URGENT_WINDOW
 from app.logging_config import log_event
 from app.services.dependencies import find_blocked, index_orders
 from app.services.prioritization import rank_orders
@@ -72,9 +73,11 @@ class _CourierState:
 
 
 def assign_orders(orders: Iterable[Order], couriers: Iterable[Courier], graph: GraphLike,
-                  current_time: float, route_cache: Optional[RouteCache] = None) -> AssignmentPlan:
+                  current_time: float, route_cache: Optional[RouteCache] = None,
+                  urgent_window: float = DEFAULT_URGENT_WINDOW) -> AssignmentPlan:
     """Atribui pedidos elegíveis a entregadores ativos e disponíveis (``available_at <= current_time``).
 
+    ``urgent_window`` (minutos) define o que é pedido urgente no ranking (padrão: ``DEFAULT_URGENT_WINDOW``).
     Complexidade: O(n log n) para ranquear + O(n * m) avaliações de rota (n pedidos, m entregadores),
     cada uma com Dijkstra memoizado por (origem, destino).
     """
@@ -82,7 +85,7 @@ def assign_orders(orders: Iterable[Order], couriers: Iterable[Courier], graph: G
     cache = route_cache or RouteCache(g)
     olist = list(orders)
     index_orders(olist)
-    ranked = rank_orders(olist, current_time)
+    ranked = rank_orders(olist, current_time, urgent_window)
     blocked = find_blocked(olist)
 
     committed: dict[str, float] = defaultdict(float)

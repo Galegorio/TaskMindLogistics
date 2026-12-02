@@ -1,0 +1,23 @@
+# Configuração das ferramentas de qualidade (pytest continua em pytest.ini).
+# Uso:  pip install -r requirements-dev.txt  ->  ruff check .  ->  ruff format --check .  ->  mypy
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = [".venv", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = [
+    "E501",   # linhas longas: o projeto usa 120 colunas e mensagens de erro em português
+    "UP007",  # X | Y em anotações: já usamos `from __future__ import annotations`
+    "B904",   # raise ... from: usamos `from None` de propósito em validações
+]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["app"]
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true

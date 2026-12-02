@@ -216,3 +216,73 @@ def test_randomized_event_streams_keep_invariants_and_are_deterministic():
         r2 = simulate(orders, couriers, classic_graph(), events)
         assert r1.fingerprint() == r2.fingerprint()
         check_invariants(r1)
+
+
+# ----------------------------------------------------------------------------------- validação e janela (revisão)
+@pytest.mark.parametrize("bad_time", [float("nan"), float("inf"), float("-inf"), None, "5", True])
+def test_event_time_must_be_finite_so_ordering_stays_deterministic(bad_time):
+    orders, couriers = chain_setup()
+    with pytest.raises(ValidationError, match="time"):
+        simulate(orders, couriers, classic_graph(), [ev("E1", bad_time, "ORDER_CANCELLED", order_id="P2")])
+
+
+@pytest.mark.parametrize("bad", [float("nan"), None, "0", float("inf")])
+def test_start_time_and_window_are_validated(bad):
+    orders, couriers = chain_setup()
+    with pytest.raises(ValidationError, match="start_time"):
+        simulate(orders, couriers, classic_graph(), [], start_time=bad)
+    with pytest.raises(ValidationError, match="urgent_window"):
+        simulate(orders, couriers, classic_graph(), [], urgent_window=bad if bad != "0" else -1)
+
+
+def test_urgent_window_is_used_in_every_replanning():
+    """D1 só consegue levar um dos dois pedidos (capacidade); a janela decide qual, no plano inicial."""
+    orders = [make_order("LOW", priority=1, weight=8, deadline=50, destination="B"),
+              make_order("HIGH", priority=5, weight=8, deadline=200, destination="B")]
+    couriers = [make_courier("D1", capacity=10)]
+    narrow = simulate(orders, couriers, classic_graph(), [])                     # padrão 30
+    wide = simulate(orders, couriers, classic_graph(), [], urgent_window=60)
+    assert narrow.orders["HIGH"].assigned_to == "D1" and narrow.orders["LOW"].status is S.PENDING
+    assert wide.orders["LOW"].assigned_to == "D1" and wide.orders["HIGH"].status is S.PENDING
+    # e também no replanejamento disparado por um evento
+    late = simulate(orders, couriers, classic_graph(), [ev("E1", 0, "ORDER_DELIVERED", order_id="NOPE")], urgent_window=60)
+    assert late.orders["LOW"].assigned_to == "D1"
+
+
+def test_simulation_request_validates_the_whole_body_before_running():
+    from app.services.simulation import SimulationRequest
+    ok = SimulationRequest.from_dict({"events": [ev("E1", 1, "ORDER_CANCELLED", order_id="P1")], "start_time": 5})
+    assert ok.start_time == 5 and len(ok.events) == 1 and ok.events[0].order_id == "P1"
+    assert SimulationRequest.from_dict({}).events == () and SimulationRequest.from_dict({}).start_time == 0
+    for bad, match in (("texto", "objeto"), ({"events": "x"}, "lista"), ({"events": {}}, "lista"),
+                       ({"event": []}, "desconhecido"), ({"start_time": float("nan")}, "start_time"),
+                       ({"start_time": "0"}, "start_time"), ({"events": [1]}, r"evento #0"),
+                       ({"events": [ev("E1", 1, "ORDER_CANCELLED", order_id="P1"), {"id": "E2"}]}, r"evento #1")):
+        with pytest.raises(ValidationError, match=match):
+            SimulationRequest.from_dict(bad)
+
+
+def test_incremental_order_creation_check_matches_the_full_validation():
+    """A validação incremental de ORDER_CREATED deve aceitar/rejeitar exatamente o que validate_dependencies faria."""
+    from app.domain.exceptions import CycleError, DuplicateOrderError, UnknownDependencyError
+    from app.services.dependencies import validate_dependencies
+    for seed in range(40):
+        rng = random.Random(seed)
+        base = [make_order("P0"), make_order("P1", dependencies=("P0",))]
+        current, known, events, expected = list(base), ["P0", "P1"], [], []
+        for k in range(25):
+            new_id = rng.choice([f"N{k}", rng.choice(known)])               # às vezes repete um ID existente
+            deps = tuple(d for d in rng.sample(known + ["GHOST"], rng.randint(0, 3)) if d != new_id)
+            order = make_order(new_id, dependencies=deps)
+            try:
+                validate_dependencies([*current, order])                     # referência: validação completa
+                ok = True
+                current.append(order)
+                known.append(new_id)
+            except (DuplicateOrderError, UnknownDependencyError, CycleError):
+                ok = False
+            expected.append("applied" if ok else "rejected")
+            events.append(ev(f"E{k}", k, "ORDER_CREATED", order=order.to_dict()))
+        res = simulate(base, [], classic_graph(), events)
+        assert [h["outcome"] for h in res.history[1:]] == expected
+        assert set(res.orders) == {o.id for o in current}
