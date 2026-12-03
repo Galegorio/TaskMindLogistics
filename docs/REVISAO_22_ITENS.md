@@ -37,7 +37,7 @@ FastAPI/httpx instalados (rodam na sua máquina e no CI).
 | # | Status | O que foi feito |
 |---|---|---|
 | 14 | Feito | Migração automática ao abrir um banco antigo (reconstrução da tabela `orders` no procedimento oficial do SQLite). Banco com pedidos inconsistentes: migração **recusada**, IDs listados, nada alterado. Testado com bancos legados reais. |
-| 15 | Documentado | Só `process_order` precisa de idempotência persistente: `add_order` repetido dá `DuplicateOrderError`; `transition` é compare-and-set (repetir um cancelamento dá `InvalidTransitionError`, sem efeito duplo); `commit_plan` usa chaves derivadas `<chave>:<pedido>`. |
+| 15 | Documentado | Atribuir, iniciar e concluir entregas têm idempotência persistente; as demais operações não precisam: `add_order` repetido dá `DuplicateOrderError`; `transition` é compare-and-set (repetir um cancelamento dá `InvalidTransitionError`, sem efeito duplo); `commit_plan` usa chaves derivadas `<chave>:<pedido>`. |
 | 16 | Documentado | Simulação em memória é decisão de escopo; persistir histórico é próximo passo possível. |
 | 17 | Documentado | Arquivo físico é intencional: cada operação abre sua conexão, o que permite testar concorrência real. |
 
@@ -47,6 +47,6 @@ FastAPI/httpx instalados (rodam na sua máquina e no CI).
 |---|---|---|
 | 18 | Feito | `test_cli.py` e `test_config.py`: variável de ambiente → `Settings` → ranking real, com precedência da opção de linha de comando. |
 | 19 | Feito (API: não verificado aqui) | Testes de contrato em `test_api.py` (códigos HTTP, formatos, casos inválidos); tabela de endpoints no README. OpenAPI mais rico depende do item 07. |
-| 20 | Parcial | `pyproject.toml` (Ruff e mypy) e `requirements-dev.txt` criados. **Não rodei** as ferramentas (sem rede para instalá-las) e **não** as coloquei no CI, para não deixar o pipeline vermelho por achados que ainda não vi. |
+| 20 | Feito | Ruff (lint e formatação) e mypy sem pendências e obrigatórios no CI, com versões fixas em `requirements-dev.txt`. |
 | 21 | Feito | O benchmark imprime Python, SO, CPU e parâmetros; sementes fixas. |
 | 22 | Adiado | Hypothesis não está instalável aqui. Já existem testes aleatórios com semente (oráculos independentes, passeios aleatórios na máquina de estados, fluxos de eventos, equivalência de rotas). Vale adicionar Hypothesis quando houver rede. |
