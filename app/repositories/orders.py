@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.domain.delivery import complete_delivery, released_by, start_delivery
 from app.domain.exceptions import (
     AlreadyAssignedError,
     CapacityExceededError,
@@ -38,7 +39,8 @@ from app.domain.exceptions import (
     UnknownOrderError,
     ValidationError,
 )
-from app.domain.models import Courier, Order, OrderStatus, ensure_transition
+from app.domain.models import Courier, Order, OrderStatus, ensure_transition, with_status
+from app.domain.validation import ensure_finite_number
 from app.logging_config import log_event
 
 log = logging.getLogger(__name__)
@@ -101,18 +103,29 @@ _INVARIANT_SQL = (
 )
 _ORDER_COLUMNS = "id,title,priority,created_at,deadline,weight,destination,dependencies,status,assigned_to"
 
+#: Estados que só se alcançam pela operação própria, com regras além da máquina de estados.
+_DEDICATED_OPERATIONS = {
+    OrderStatus.ASSIGNED: "process_order",
+    OrderStatus.IN_TRANSIT: "start_delivery",
+    OrderStatus.DELIVERED: "complete_delivery",
+}
+
 #: Gancho de injeção de falhas (apenas testes): ``hook(stage, conn)`` é chamado dentro da transação.
 FaultHook = Callable[[str, sqlite3.Connection], None]
 
 
 @dataclass(frozen=True)
 class ProcessResult:
-    """Resultado de ``process_order``. ``replayed=True`` quando a resposta veio da chave de idempotência."""
+    """Resultado de atribuir, iniciar ou concluir. ``replayed=True``: a resposta veio da chave de idempotência.
+
+    ``released`` só é preenchido ao concluir: pedidos que deixaram de estar bloqueados por dependências.
+    """
 
     order_id: str
     courier_id: str
     status: str
     replayed: bool
+    released: tuple[str, ...] = ()
 
 
 class OrderRepository:
@@ -275,7 +288,7 @@ class OrderRepository:
                         order.assigned_to,
                     ),
                 )
-                self._audit(conn, "ORDER_CREATED", order.id)
+                self._audit(conn, "ORDER_CREATED", order.id, order.assigned_to, details={"to": order.status.value})
         except sqlite3.IntegrityError as exc:
             raise DuplicateOrderError(f"pedido {order.id!r} já existe") from exc
         except OverflowError as exc:  # inteiro acima de 64 bits: o SQLite não guarda
@@ -358,42 +371,185 @@ class OrderRepository:
         finally:
             conn.close()
 
+    def order_history(self, order_id: str) -> list[dict[str, Any]]:
+        """Transições do pedido em ordem cronológica: instante (UTC), status anterior, novo status e entregador.
+
+        Sai da trilha de auditoria, gravada na mesma transação de cada mudança de status.
+        """
+        conn = self._connect()
+        try:
+            self._require_order(conn, order_id)
+            rows = conn.execute(
+                "SELECT at, courier_id, details FROM audit_log WHERE order_id=? "
+                "AND event IN ('ORDER_CREATED','ORDER_ASSIGNED','ORDER_STATUS_CHANGED') ORDER BY id",
+                (order_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        history = []
+        for r in rows:
+            details = json.loads(r["details"] or "{}")
+            if "to" in details:  # cadastros antigos não registravam o status inicial
+                history.append(
+                    {
+                        "at": r["at"].replace(" ", "T") + "Z",
+                        "from": details.get("from"),
+                        "to": details["to"],
+                        "courier_id": r["courier_id"],
+                    }
+                )
+        return history
+
     # ---------------------------------------------------------------- transições
+    def _require_order(self, conn: sqlite3.Connection, order_id: str) -> Order:
+        row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if row is None:
+            raise UnknownOrderError(f"pedido {order_id!r} não existe")
+        return self._to_order(row)
+
+    def _find_courier(self, conn: sqlite3.Connection, courier_id: str | None) -> Courier | None:
+        row = conn.execute("SELECT * FROM couriers WHERE id=?", (courier_id,)).fetchone()
+        return self._to_courier(row) if row else None
+
+    @staticmethod
+    def _delivered_among(conn: sqlite3.Connection, ids: Iterable[str]) -> set[str]:
+        sql = "SELECT id FROM orders WHERE id IN (SELECT value FROM json_each(?)) AND status='delivered'"
+        return {r["id"] for r in conn.execute(sql, (json.dumps(list(ids)),))}
+
+    def _pending_dependencies(self, conn: sqlite3.Connection, order: Order) -> list[str]:
+        if not order.dependencies:
+            return []
+        delivered = self._delivered_among(conn, order.dependencies)
+        return [d for d in order.dependencies if d not in delivered]
+
+    def _change_status(
+        self,
+        conn: sqlite3.Connection,
+        before: Order,
+        after: Order,
+        key: str | None = None,
+        event: str = "ORDER_STATUS_CHANGED",
+    ) -> None:
+        """Grava ``before -> after`` com atualização condicional (compare-and-set) e registra no histórico."""
+        self._hook("before_update", conn)
+        cur = conn.execute(
+            "UPDATE orders SET status=?, assigned_to=? WHERE id=? AND status=?",
+            (after.status.value, after.assigned_to, before.id, before.status.value),
+        )
+        if cur.rowcount != 1:
+            raise ConcurrentModificationError(f"pedido {before.id!r} mudou de status durante a operação")
+        self._hook("after_update", conn)
+        if after.assigned_to is None:  # libera a atribuição (capacidade e unicidade)
+            conn.execute("DELETE FROM assignments WHERE order_id=?", (before.id,))
+        courier_id = after.assigned_to or before.assigned_to
+        self._audit(conn, event, before.id, courier_id, key, {"from": before.status.value, "to": after.status.value})
+
     def transition(self, order_id: str, new_status: OrderStatus) -> Order:
-        """Muda o status respeitando a máquina de estados, com atualização condicional (compare-and-set)."""
+        """Cancela, bloqueia ou devolve um pedido à fila, respeitando a máquina de estados.
+
+        Atribuir, iniciar e concluir têm regras próprias: ``process_order``, ``start_delivery`` e
+        ``complete_delivery``.
+        """
         new_status = OrderStatus(new_status)
         with self._write_txn() as conn:
-            row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-            if row is None:
-                raise UnknownOrderError(f"pedido {order_id!r} não existe")
-            current = OrderStatus(row["status"])
-            ensure_transition(order_id, current, new_status)
-            if new_status is OrderStatus.ASSIGNED:
+            order = self._require_order(conn, order_id)
+            ensure_transition(order_id, order.status, new_status)
+            if new_status in _DEDICATED_OPERATIONS:
                 raise ValidationError(
-                    f"pedido {order_id!r}: use process_order para atribuir "
-                    "(exige entregador, capacidade e chave de idempotência)"
+                    f"pedido {order_id!r}: use {_DEDICATED_OPERATIONS[new_status]} para passar a {new_status.value!r}"
                 )
-            clear_courier = new_status in (OrderStatus.PENDING, OrderStatus.CANCELLED)
-            cur = conn.execute(
-                "UPDATE orders SET status=?, assigned_to=CASE WHEN ? THEN NULL ELSE assigned_to END "
-                "WHERE id=? AND status=?",
-                (new_status.value, int(clear_courier), order_id, current.value),
-            )
-            if cur.rowcount != 1:
-                raise ConcurrentModificationError(f"pedido {order_id!r} mudou de status durante a operação")
-            if clear_courier:  # libera a atribuição (capacidade e unicidade)
-                conn.execute("DELETE FROM assignments WHERE order_id=?", (order_id,))
-            self._audit(
-                conn,
-                "ORDER_STATUS_CHANGED",
-                order_id,
-                row["assigned_to"],
-                details={"from": current.value, "to": new_status.value},
-            )
-            updated = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-            return self._to_order(updated)
+            updated = with_status(order, new_status)
+            self._change_status(conn, order, updated)
+            return updated
 
-    # ---------------------------------------------------------------- atribuição idempotente
+    # ---------------------------------------------------------------- operações idempotentes
+    def _idempotent(
+        self, name: str, order_id: str, courier_id: str | None, key: str, operation: Callable[..., ProcessResult]
+    ) -> ProcessResult:
+        """Executa ``operation(conn)`` numa transação; se falhar, desfaz tudo e audita ``<name>_REJECTED``."""
+        if not isinstance(key, str) or not key.strip():
+            raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
+        try:
+            with self._write_txn() as conn:
+                return operation(conn)
+        except Exception as exc:
+            self._audit_rejection(name, exc, order_id, courier_id, key)
+            raise
+
+    def _replay(self, conn: sqlite3.Connection, name: str, key: str, request: dict[str, Any]) -> ProcessResult | None:
+        """Resposta salva da chave, ou ``None`` se ela é nova. Outro pedido ou outra operação: conflito."""
+        saved = conn.execute("SELECT response FROM idempotency_keys WHERE key=?", (key,)).fetchone()
+        if saved is None:
+            return None
+        data = json.loads(saved["response"])
+        if any(data.get(field) != value for field, value in request.items()):
+            raise IdempotencyConflictError(
+                f"chave {key!r} já usada para {data}; não pode ser reutilizada para {request}"
+            )
+        self._audit(conn, f"{name}_REPLAYED", data["order_id"], data["courier_id"], key)
+        released = tuple(data.get("released", ()))
+        return ProcessResult(data["order_id"], data["courier_id"], data["status"], replayed=True, released=released)
+
+    @staticmethod
+    def _remember(conn: sqlite3.Connection, key: str, response: dict[str, Any]) -> None:
+        conn.execute(
+            "INSERT INTO idempotency_keys(key, order_id, courier_id, response) VALUES (?,?,?,?)",
+            (key, response["order_id"], response["courier_id"], json.dumps(response)),
+        )
+
+    def start_delivery(self, order_id: str, idempotency_key: str) -> ProcessResult:
+        """Registra a saída para entrega (``assigned -> in_transit``). Idempotente, como ``process_order``."""
+
+        def operation(conn: sqlite3.Connection) -> ProcessResult:
+            request = {"order_id": order_id, "status": OrderStatus.IN_TRANSIT.value}
+            if (saved := self._replay(conn, "ORDER_START", idempotency_key, request)) is not None:
+                return saved
+            order = self._require_order(conn, order_id)
+            courier = self._find_courier(conn, order.assigned_to)
+            started = start_delivery(order, courier, self._pending_dependencies(conn, order))
+            self._change_status(conn, order, started, idempotency_key)
+            assert started.assigned_to is not None  # invariante de in_transit
+            self._remember(conn, idempotency_key, {**request, "courier_id": started.assigned_to})
+            return ProcessResult(order_id, started.assigned_to, started.status.value, replayed=False)
+
+        return self._idempotent("ORDER_START", order_id, None, idempotency_key, operation)
+
+    def complete_delivery(self, order_id: str, current_time: float, idempotency_key: str) -> ProcessResult:
+        """Confirma a entrega (``in_transit -> delivered``) no minuto ``current_time``. Idempotente.
+
+        Na mesma transação: a carga do entregador é liberada, ele passa a estar no destino e os pedidos que só
+        esperavam por este deixam de estar bloqueados (``released``).
+        """
+        now = float(ensure_finite_number(current_time, "current_time", minimum=0))
+
+        def operation(conn: sqlite3.Connection) -> ProcessResult:
+            request = {"order_id": order_id, "status": OrderStatus.DELIVERED.value, "current_time": now}
+            if (saved := self._replay(conn, "ORDER_DELIVERY", idempotency_key, request)) is not None:
+                return saved
+            order = self._require_order(conn, order_id)
+            delivered, courier = complete_delivery(order, self._find_courier(conn, order.assigned_to), now)
+            self._change_status(conn, order, delivered, idempotency_key)
+            if courier is not None:
+                conn.execute(
+                    "UPDATE couriers SET location=?, available_at=? WHERE id=?",
+                    (courier.location, courier.available_at, courier.id),
+                )
+            waiting = {
+                r["id"]: self._to_order(r)
+                for r in conn.execute("SELECT * FROM orders WHERE status IN ('pending','blocked') ORDER BY rowid")
+            }
+            needed = {d for o in waiting.values() if order_id in o.dependencies for d in o.dependencies}
+            released = released_by(order_id, waiting.values(), self._delivered_among(conn, needed))
+            for o in released:
+                if o.status is not waiting[o.id].status:
+                    self._change_status(conn, waiting[o.id], o, idempotency_key)
+            assert delivered.assigned_to is not None  # veio de in_transit
+            ids = tuple(o.id for o in released)
+            self._remember(conn, idempotency_key, {**request, "courier_id": delivered.assigned_to, "released": ids})
+            return ProcessResult(order_id, delivered.assigned_to, delivered.status.value, False, ids)
+
+        return self._idempotent("ORDER_DELIVERY", order_id, None, idempotency_key, operation)
+
     def process_order(self, order_id: str, courier_id: str, idempotency_key: str) -> ProcessResult:
         """Atribui ``order_id`` a ``courier_id`` de forma atômica, sem duplicidade e idempotente.
 
@@ -402,14 +558,13 @@ class OrderRepository:
         * Pedido já atribuído (mesmo por outra chave) -> ``AlreadyAssignedError``.
         * Falhas de regra NÃO consomem a chave: o cliente pode corrigir e tentar de novo.
         """
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
-        try:
-            with self._write_txn() as conn:
-                return self._process_locked(conn, order_id, courier_id, idempotency_key)
-        except Exception as exc:
-            self._audit_rejection(exc, order_id, courier_id, idempotency_key)
-            raise
+        return self._idempotent(
+            "ORDER_ASSIGN",
+            order_id,
+            courier_id,
+            idempotency_key,
+            lambda conn: self._process_locked(conn, order_id, courier_id, idempotency_key),
+        )
 
     def commit_plan(self, assignments: Iterable[tuple[str, str]], idempotency_key: str) -> list[dict[str, Any]]:
         """Confirma um plano de distribuição: ``(order_id, courier_id)`` -> ``process_order`` por pedido.
@@ -439,24 +594,13 @@ class OrderRepository:
         return results
 
     def _process_locked(self, conn: sqlite3.Connection, order_id: str, courier_id: str, key: str) -> ProcessResult:
-        saved = conn.execute("SELECT * FROM idempotency_keys WHERE key=?", (key,)).fetchone()
-        if saved is not None:
-            if (saved["order_id"], saved["courier_id"]) != (order_id, courier_id):
-                raise IdempotencyConflictError(
-                    f"chave {key!r} já usada para {saved['order_id']!r}/{saved['courier_id']!r}; "
-                    f"não pode ser reutilizada para {order_id!r}/{courier_id!r}"
-                )
-            self._audit(conn, "ORDER_ASSIGN_REPLAYED", order_id, courier_id, key)
-            data = json.loads(saved["response"])
-            return ProcessResult(data["order_id"], data["courier_id"], data["status"], replayed=True)
-
-        row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-        if row is None:
-            raise UnknownOrderError(f"pedido {order_id!r} não existe")
-        crow = conn.execute("SELECT * FROM couriers WHERE id=?", (courier_id,)).fetchone()
-        if crow is None:
+        response = {"order_id": order_id, "courier_id": courier_id, "status": OrderStatus.ASSIGNED.value}
+        if (saved := self._replay(conn, "ORDER_ASSIGN", key, response)) is not None:
+            return saved
+        order = self._require_order(conn, order_id)
+        courier = self._find_courier(conn, courier_id)
+        if courier is None:
             raise UnknownCourierError(f"entregador {courier_id!r} não existe")
-        order, courier = self._to_order(row), self._to_courier(crow)
 
         if order.status is OrderStatus.ASSIGNED or order.status is OrderStatus.IN_TRANSIT:
             raise AlreadyAssignedError(
@@ -466,16 +610,9 @@ class OrderRepository:
         if not courier.active:
             raise CourierUnavailableError(f"entregador {courier_id!r} está inativo")
 
-        deps = list(dict.fromkeys(order.dependencies))
-        if deps:
-            marks = ",".join("?" * len(deps))
-            delivered = {
-                r["id"]
-                for r in conn.execute(f"SELECT id FROM orders WHERE id IN ({marks}) AND status='delivered'", deps)
-            }
-            pendentes = [d for d in deps if d not in delivered]
-            if pendentes:
-                raise OrderBlockedError(f"pedido {order_id!r} bloqueado: dependências não entregues {pendentes}")
+        pendentes = self._pending_dependencies(conn, order)
+        if pendentes:
+            raise OrderBlockedError(f"pedido {order_id!r} bloqueado: dependências não entregues {pendentes}")
 
         load = conn.execute(
             "SELECT COALESCE(SUM(weight),0) FROM orders "  # inclui pedidos cadastrados já atribuídos
@@ -487,14 +624,8 @@ class OrderRepository:
                 f"entregador {courier_id!r}: carga {load:g} + {order.weight:g} excede a capacidade {courier.capacity:g}"
             )
 
-        self._hook("before_update", conn)
-        cur = conn.execute(
-            "UPDATE orders SET status='assigned', assigned_to=? WHERE id=? AND status=?",
-            (courier_id, order_id, order.status.value),
-        )
-        if cur.rowcount != 1:
-            raise ConcurrentModificationError(f"pedido {order_id!r} mudou de status durante a operação")
-        self._hook("after_update", conn)
+        assigned = with_status(order, OrderStatus.ASSIGNED, courier_id)
+        self._change_status(conn, order, assigned, key, event="ORDER_ASSIGNED")
         try:
             conn.execute(
                 "INSERT INTO assignments(order_id, courier_id, idempotency_key) VALUES (?,?,?)",
@@ -503,22 +634,17 @@ class OrderRepository:
         except sqlite3.IntegrityError as exc:
             raise AlreadyAssignedError(f"pedido {order_id!r} já possui atribuição") from exc
         self._hook("after_assignment", conn)
-        response = {"order_id": order_id, "courier_id": courier_id, "status": OrderStatus.ASSIGNED.value}
-        conn.execute(
-            "INSERT INTO idempotency_keys(key, order_id, courier_id, response) VALUES (?,?,?,?)",
-            (key, order_id, courier_id, json.dumps(response)),
-        )
-        self._audit(conn, "ORDER_ASSIGNED", order_id, courier_id, key, {"from": order.status.value, "to": "assigned"})
+        self._remember(conn, key, response)
         log_event(log, "order_assigned", order_id=order_id, courier_id=courier_id, idempotency_key=key)
         return ProcessResult(order_id, courier_id, OrderStatus.ASSIGNED.value, replayed=False)
 
-    def _audit_rejection(self, exc: Exception, order_id: str, courier_id: str, key: str) -> None:
+    def _audit_rejection(self, name: str, exc: Exception, order_id: str, courier_id: str | None, key: str) -> None:
         """Registra a tentativa que falhou em transação própria (o rollback anterior não a apagou)."""
         try:
             with self._write_txn() as conn:
                 self._audit(
                     conn,
-                    "ORDER_ASSIGN_REJECTED",
+                    f"{name}_REJECTED",
                     order_id,
                     courier_id,
                     key,
@@ -529,7 +655,7 @@ class OrderRepository:
         level = logging.WARNING if isinstance(exc, TaskMindError) else logging.ERROR
         log_event(
             log,
-            "order_assign_rejected",
+            f"{name.lower()}_rejected",
             level=level,
             order_id=order_id,
             courier_id=courier_id,

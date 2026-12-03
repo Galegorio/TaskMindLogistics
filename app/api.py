@@ -7,6 +7,7 @@ Contratos importantes:
 * ``GET /ready``   -> readiness: o banco SQLite responde (503 se não).
 * ``POST /plan``   -> DRY-RUN: calcula a distribuição, NÃO grava nada (``"dry_run": true``).
 * ``POST /plan/commit`` -> calcula e confirma via ``process_order`` (idempotente, exige ``Idempotency-Key``).
+* ``POST /orders/{id}/start`` e ``/deliver`` -> saída e conclusão da entrega; confirmar o plano só atribui.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ from app.domain.validation import ensure_finite_number, is_valid_unicode
 from app.integrations.taskmind import experimental_rank
 from app.logging_config import configure_logging
 from app.repositories.files import load_graph
-from app.repositories.orders import OrderRepository
+from app.repositories.orders import OrderRepository, ProcessResult
 from app.services.assignment import AssignmentPlan, assign_orders
 from app.services.prioritization import explain_rank
 from app.services.routing import shortest_path
@@ -69,6 +70,10 @@ def _plan_body(plan: AssignmentPlan) -> dict[str, Any]:
         "blocked": {k: list(v) for k, v in plan.blocked.items()},
         "at_risk": [a.order_id for a in plan.at_risk],
     }
+
+
+def _result_body(r: ProcessResult) -> dict[str, Any]:
+    return {"order_id": r.order_id, "courier_id": r.courier_id, "status": r.status, "replayed": r.replayed}
 
 
 def create_app(settings: Settings | None = None) -> Any:
@@ -162,7 +167,28 @@ def create_app(settings: Settings | None = None) -> Any:
         if not isinstance(courier_id, str) or not is_valid_unicode(courier_id):
             raise ValidationError("campo 'courier_id' é obrigatório")
         r = repo.process_order(order_id, courier_id, idempotency_key)
-        return {"order_id": r.order_id, "courier_id": r.courier_id, "status": r.status, "replayed": r.replayed}
+        return _result_body(r)
+
+    @app.post("/orders/{order_id}/start")
+    def start(order_id: str, idempotency_key: str | None = Header(None)) -> dict:
+        """Registra a saída para entrega de um pedido atribuído. Cabeçalho ``Idempotency-Key`` obrigatório."""
+        if not idempotency_key:
+            raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        return _result_body(repo.start_delivery(order_id, idempotency_key))
+
+    @app.post("/orders/{order_id}/deliver")
+    def deliver(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
+        """Confirma a entrega. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 120}``."""
+        if not idempotency_key:
+            raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        r = repo.complete_delivery(order_id, now, idempotency_key)
+        return {**_result_body(r), "released": list(r.released)}
+
+    @app.get("/orders/{order_id}/history")
+    def history(order_id: str) -> list[dict]:
+        """Transições de status com instante (UTC) e entregador responsável."""
+        return repo.order_history(order_id)
 
     @app.post("/orders/{order_id}/cancel")
     def cancel(order_id: str) -> dict:

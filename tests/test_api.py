@@ -168,3 +168,29 @@ def test_unknown_dependency_is_rejected_and_does_not_break_simulation(tmp_path):
     assert r.status_code == 422 and r.json()["error"] == "UnknownDependencyError"
     assert c.post("/orders", json={**ORDER, "id": "P2", "dependencies": ["P1"]}).status_code == 201
     assert c.post("/simulate", json={"events": []}).status_code == 200
+
+
+def test_delivery_lifecycle_over_http(tmp_path):
+    c = client(tmp_path)
+
+    def key(k):
+        return {"Idempotency-Key": k}
+
+    plan = c.post("/plan/commit", json={"current_time": 0}, headers=key("p")).json()
+    courier = plan["results"][0]["courier_id"]
+    assert c.get("/orders").json()[0]["status"] == "assigned"
+    assert c.post("/orders/P1/deliver", json={"current_time": 5}, headers=key("d")).status_code == 409  # não saiu
+    assert c.post("/orders/P1/start").status_code == 422  # sem chave
+    assert c.post("/orders/P1/start", headers=key("s")).json() == {
+        "order_id": "P1",
+        "courier_id": courier,
+        "status": "in_transit",
+        "replayed": False,
+    }
+    assert c.post("/orders/P1/cancel").status_code == 409
+    assert c.post("/orders/P1/deliver", json={"current_time": 5}).status_code == 422
+    assert c.post("/orders/P1/deliver", json={}, headers=key("d")).status_code == 422
+    done = c.post("/orders/P1/deliver", json={"current_time": 5}, headers=key("d")).json()
+    assert (done["status"], done["released"]) == ("delivered", [])
+    assert [h["to"] for h in c.get("/orders/P1/history").json()] == ["pending", "assigned", "in_transit", "delivered"]
+    assert c.get("/orders/NOPE/history").status_code == 404

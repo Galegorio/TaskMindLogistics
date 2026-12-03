@@ -75,6 +75,7 @@ TaskMindLogistics/
 ├── app/
 │   ├── domain/
 │   │   ├── models.py           # Entidades, estados e invariantes
+│   │   ├── delivery.py         # Regras de saída e conclusão de entregas
 │   │   └── exceptions.py       # Exceções de domínio
 │   ├── services/
 │   │   ├── prioritization.py   # Ranking de pedidos
@@ -438,6 +439,9 @@ A API é uma interface opcional construída com FastAPI.
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
 | `POST /plan/commit` | Calcula e confirma atribuições individualmente por meio de `process_order`. Exige `Idempotency-Key`. |
 | `POST /orders/{id}/assign` | Realiza uma atribuição individual idempotente. Exige `Idempotency-Key`. |
+| `POST /orders/{id}/start` | Registra a saída para entrega (`assigned → in_transit`). Exige `Idempotency-Key`. |
+| `POST /orders/{id}/deliver` | Confirma a entrega (`in_transit → delivered`); corpo `{"current_time": 120}`. Exige `Idempotency-Key`. |
+| `GET /orders/{id}/history` | Transições do pedido, com instante (UTC) e entregador responsável. |
 | `POST /simulate` | Executa uma simulação com eventos e horário inicial validados. |
 
 ### Planejamento e confirmação
@@ -445,6 +449,15 @@ A API é uma interface opcional construída com FastAPI.
 O endpoint `/plan` apenas calcula uma proposta de distribuição e não grava as atribuições.
 
 Já `/plan/commit` confirma as atribuições utilizando `process_order`. Cada atribuição é atômica e idempotente, mas o plano inteiro não é uma única transação: rejeições são apresentadas individualmente por pedido.
+
+### Ciclo de entrega
+
+`/plan/commit` e `/assign` apenas atribuem o pedido. A saída e a conclusão são operações próprias, atômicas e idempotentes:
+
+1. `/start` exige entregador ativo e dependências entregues.
+2. `/deliver` libera a carga do entregador, atualiza sua posição para o destino e devolve em `released` os pedidos que deixaram de estar bloqueados.
+
+Repetir a mesma chave devolve a resposta original; usá-la em outra operação ou com outros dados resulta em `409`.
 
 ---
 
@@ -454,7 +467,7 @@ Já `/plan/commit` confirma as atribuições utilizando `process_order`. Cada at
 - **Replanejamento:** um entregador ocioso só recebe novos pedidos depois de concluir a carga atual, conforme a simplificação adotada.
 - **Cancelamento:** pedidos em trânsito não podem ser cancelados. Essa é uma regra de negócio definida na máquina de estados.
 - **Simulação:** é executada em memória; seu histórico não sobrevive a reinicializações.
-- **Idempotência persistente:** `process_order` é a operação com idempotência persistida. As demais operações possuem mecanismos próprios de segurança, conforme documentado na revisão técnica.
+- **Idempotência persistente:** atribuir, iniciar e concluir entregas têm idempotência persistida. As demais operações possuem mecanismos próprios de segurança, conforme documentado na revisão técnica.
 - **Confirmação de planos:** cada atribuição de `POST /plan/commit` é atômica, mas o plano inteiro não é. Um pedido rejeitado não impede necessariamente a confirmação dos demais.
 - **SQLite:** o projeto exige um arquivo físico para o banco, pois cada operação abre sua própria conexão. Essa decisão também permite testar concorrência entre conexões reais.
 

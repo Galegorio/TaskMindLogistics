@@ -127,8 +127,8 @@ def test_dependencies_block_assignment_until_delivered(repo):
     with pytest.raises(OrderBlockedError, match="P1"):
         repo.process_order("P2", "D2", "x")
     repo.process_order("P1", "D1", "a")
-    repo.transition("P1", S.IN_TRANSIT)
-    repo.transition("P1", S.DELIVERED)
+    repo.start_delivery("P1", "s")
+    repo.complete_delivery("P1", 10, "d")
     assert repo.process_order("P2", "D2", "y").status == "assigned"
 
 
@@ -149,10 +149,10 @@ def test_invalid_transitions_are_rejected(repo):
     repo.process_order("P1", "D1", "a")
     with pytest.raises(InvalidTransitionError):
         repo.transition("P1", S.DELIVERED)  # assigned -> delivered (falta in_transit)
-    repo.transition("P1", S.IN_TRANSIT)
+    repo.start_delivery("P1", "s")
     with pytest.raises(InvalidTransitionError):
         repo.transition("P1", S.CANCELLED)  # em trânsito não cancela
-    repo.transition("P1", S.DELIVERED)
+    repo.complete_delivery("P1", 10, "d")
     for target in (S.PENDING, S.CANCELLED, S.ASSIGNED):
         with pytest.raises(InvalidTransitionError):
             repo.transition("P1", target)  # estado final
@@ -302,8 +302,8 @@ def test_blocked_order_can_be_assigned_once_dependencies_are_delivered(repo):
     with pytest.raises(OrderBlockedError):
         repo.process_order("PB", "D2", "x")  # dependência ainda pendente
     repo.process_order("P1", "D1", "a")
-    repo.transition("P1", S.IN_TRANSIT)
-    repo.transition("P1", S.DELIVERED)
+    repo.start_delivery("P1", "s")
+    repo.complete_delivery("P1", 10, "d")
     assert repo.process_order("PB", "D2", "y").status == "assigned"
     assert repo.get_order("PB").status is S.ASSIGNED and repo.get_order("PB").assigned_to == "D2"
 
