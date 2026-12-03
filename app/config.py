@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -13,6 +14,9 @@ DEFAULT_URGENT_WINDOW = 30.0  # minutos até o prazo para um pedido ser "urgente
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
+DEFAULT_TASKMIND_API_URL = "http://localhost:8080"
+DEFAULT_TASKMIND_API_TIMEOUT = 5.0  # segundos
+DEFAULT_TASKMIND_API_EPOCH = "2026-01-01T00:00:00Z"  # instante que corresponde ao minuto 0 do Logistics
 _ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -41,13 +45,45 @@ def _parse_window(name: str, raw: object) -> float:
         raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número finito >= 0, em minutos)") from exc
 
 
+def _parse_url(name: str, raw: object) -> str:
+    value = str(raw).strip().rstrip("/")
+    if not (value.startswith("http://") or value.startswith("https://")) or "://" not in value or value.endswith("://"):
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado http://host:porta ou https://...)")
+    return value
+
+
+def _parse_timeout(name: str, raw: object) -> float:
+    if isinstance(raw, bool):
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número finito > 0, em segundos)")
+    try:
+        value = float(raw)  # type: ignore[arg-type]
+        ensure_finite_number(value, name)
+    except (TypeError, ValueError, ValidationError) as exc:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número finito > 0, em segundos)") from exc
+    if value <= 0:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número finito > 0, em segundos)")
+    return value
+
+
+def _parse_epoch(name: str, raw: object) -> str:
+    text = str(raw).strip()
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado instante ISO-8601 com fuso, ex.: {DEFAULT_TASKMIND_API_EPOCH})") from exc
+    if parsed.tzinfo is None:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (informe o fuso, ex.: Z ou -03:00)")
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 @dataclass(frozen=True)
 class Settings:
     """Configurações da aplicação (validadas na criação).
 
     Variáveis de ambiente: TASKMIND_DB_PATH, TASKMIND_DATA_DIR, TASKMIND_LOG_LEVEL,
-    TASKMIND_LOG_JSON (0/1) e TASKMIND_URGENT_WINDOW (minutos). Valores inválidos levantam
-    ``ConfigurationError`` citando a variável.
+    TASKMIND_LOG_JSON (0/1) e TASKMIND_URGENT_WINDOW (minutos). Integração opcional com a TaskMindAPI:
+    TASKMIND_API_ENABLED (padrão desligada), TASKMIND_API_URL, TASKMIND_API_TIMEOUT (segundos) e
+    TASKMIND_API_EPOCH (instante do minuto 0). Valores inválidos levantam ``ConfigurationError`` citando a variável.
     """
 
     db_path: Path
@@ -55,12 +91,21 @@ class Settings:
     log_level: str
     log_json: bool
     urgent_window_minutes: float
+    taskmind_api_enabled: bool = False
+    taskmind_api_url: str = DEFAULT_TASKMIND_API_URL
+    taskmind_api_timeout: float = DEFAULT_TASKMIND_API_TIMEOUT
+    taskmind_api_epoch: str = DEFAULT_TASKMIND_API_EPOCH
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "log_level", _parse_log_level("log_level", str(self.log_level)))
         object.__setattr__(self, "urgent_window_minutes", _parse_window("urgent_window_minutes", self.urgent_window_minutes))
         if not isinstance(self.log_json, bool):
             raise ConfigurationError(f"log_json deve ser booleano (recebido {self.log_json!r})")
+        if not isinstance(self.taskmind_api_enabled, bool):
+            raise ConfigurationError(f"taskmind_api_enabled deve ser booleano (recebido {self.taskmind_api_enabled!r})")
+        object.__setattr__(self, "taskmind_api_url", _parse_url("taskmind_api_url", self.taskmind_api_url))
+        object.__setattr__(self, "taskmind_api_timeout", _parse_timeout("taskmind_api_timeout", self.taskmind_api_timeout))
+        object.__setattr__(self, "taskmind_api_epoch", _parse_epoch("taskmind_api_epoch", self.taskmind_api_epoch))
 
     @classmethod
     def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Settings":
@@ -72,4 +117,8 @@ class Settings:
             log_level=_parse_log_level("TASKMIND_LOG_LEVEL", env.get("TASKMIND_LOG_LEVEL", "INFO")),
             log_json=_parse_bool("TASKMIND_LOG_JSON", env.get("TASKMIND_LOG_JSON", "1")),
             urgent_window_minutes=_parse_window("TASKMIND_URGENT_WINDOW", env.get("TASKMIND_URGENT_WINDOW", DEFAULT_URGENT_WINDOW)),
+            taskmind_api_enabled=_parse_bool("TASKMIND_API_ENABLED", env.get("TASKMIND_API_ENABLED", "0")),
+            taskmind_api_url=_parse_url("TASKMIND_API_URL", env.get("TASKMIND_API_URL", DEFAULT_TASKMIND_API_URL)),
+            taskmind_api_timeout=_parse_timeout("TASKMIND_API_TIMEOUT", env.get("TASKMIND_API_TIMEOUT", DEFAULT_TASKMIND_API_TIMEOUT)),
+            taskmind_api_epoch=_parse_epoch("TASKMIND_API_EPOCH", env.get("TASKMIND_API_EPOCH", DEFAULT_TASKMIND_API_EPOCH)),
         )

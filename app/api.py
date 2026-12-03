@@ -25,7 +25,8 @@ from app.logging_config import configure_logging
 from app.repositories.files import load_graph
 from app.repositories.orders import OrderRepository
 from app.services.assignment import AssignmentPlan, assign_orders
-from app.services.prioritization import explain_rank, rank_orders
+from app.integrations.taskmind import experimental_rank
+from app.services.prioritization import explain_rank
 from app.services.routing import shortest_path
 from app.services.simulation import SimulationRequest, simulate
 
@@ -95,8 +96,9 @@ def create_app(settings: Optional[Settings] = None) -> Any:
 
     @app.get("/rank")
     def rank(current_time: float) -> list[dict]:
-        return [{"order": o.to_dict(), "why": explain_rank(o, current_time, window)}
-                for o in rank_orders(repo.list_orders(), current_time, window)]
+        # Com TASKMIND_API_ENABLED=1 compara com a TaskMindAPI (só log); o resultado devolvido é sempre o local.
+        ranked, _comparison = experimental_rank(repo.list_orders(), current_time, settings)
+        return [{"order": o.to_dict(), "why": explain_rank(o, current_time, window)} for o in ranked]
 
     @app.get("/route")
     def route(origin: str, destination: str) -> dict:

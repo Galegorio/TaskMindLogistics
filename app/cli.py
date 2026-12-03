@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from typing import Optional, Sequence
 
 from app.config import Settings
 from app.domain.exceptions import TaskMindError
 from app.domain.validation import ensure_finite_number
+from app.integrations.taskmind import experimental_rank
 from app.logging_config import configure_logging
 from app.repositories.files import load_couriers, load_graph, load_orders
 from app.services.assignment import assign_orders
 from app.services.dependencies import validate_dependencies
-from app.services.prioritization import explain_rank, rank_orders
+from app.services.prioritization import explain_rank
 
 
 def run(time: float, urgent_window: float, settings: Settings) -> None:
@@ -25,8 +27,11 @@ def run(time: float, urgent_window: float, settings: Settings) -> None:
     print("Ordem topológica:", " -> ".join(report.execution_order))
     print("Bloqueados:", {k: list(v) for k, v in report.blocked.items()} or "nenhum")
     print(f"\nFila de prioridade em t={time:g} (janela de urgência {urgent_window:g} min):")
-    for pos, o in enumerate(rank_orders(orders, time, urgent_window), 1):
+    ranked, comparison = experimental_rank(orders, time, replace(settings, urgent_window_minutes=urgent_window))
+    for pos, o in enumerate(ranked, 1):
         print(f"  {pos}. {explain_rank(o, time, urgent_window)}")
+    if comparison is not None:
+        print(f"  [TaskMindAPI] {comparison.describe()}")
     plan = assign_orders(orders, couriers, graph, time, urgent_window=urgent_window)
     print("\nAtribuições:")
     for a in plan.assignments:
