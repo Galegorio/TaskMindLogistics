@@ -380,3 +380,41 @@ def test_incremental_order_creation_check_matches_the_full_validation():
         res = simulate(base, [], classic_graph(), events)
         assert [h["outcome"] for h in res.history[1:]] == expected
         assert set(res.orders) == {o.id for o in current}
+
+
+# ----------------------------------------------------------------------------------- pedidos já atribuídos
+def test_preassigned_order_departs_and_is_delivered_without_reassignment():
+    orders = [
+        make_order("P1", status=S.ASSIGNED, assigned_to="D1", destination="B"),
+        make_order("P2", status=S.BLOCKED, dependencies=("P1",), destination="C"),
+    ]
+    events = [ev("E1", 3, "ORDER_DEPARTED", order_id="P1"), ev("E2", 8, "ORDER_DELIVERED", order_id="P1")]
+    couriers = [make_courier("D1"), make_courier("D2", active=False)]
+    start = simulate(orders, couriers, classic_graph(), [])
+    assert start.orders["P1"].status is S.ASSIGNED  # não sai sozinho
+    res = simulate(orders, couriers, classic_graph(), events)
+    assert [h["outcome"] for h in res.history] == ["applied"] * 3
+    assert res.orders["P1"].status is S.DELIVERED and res.orders["P1"].assigned_to == "D1"
+    assert all(a["order_id"] != "P1" for h in res.history for a in h["assigned"])
+    assert res.orders["P2"].assigned_to == "D1" and res.plan["P2"].travel_time == 7  # liberado e replanejado de B
+
+
+def test_preassigned_departure_follows_the_real_operation_rules():
+    orders = [
+        make_order("PEND", destination="Z"),
+        make_order("BLOQ", status=S.ASSIGNED, assigned_to="D1", dependencies=("PEND",)),
+        make_order("OFF", status=S.ASSIGNED, assigned_to="D2"),
+        make_order("OK", status=S.ASSIGNED, assigned_to="D1"),
+    ]
+    events = [ev(f"E{i}", i, "ORDER_DEPARTED", order_id=o) for i, o in enumerate(("PEND", "BLOQ", "OFF", "OK", "OK"))]
+    events.append(ev("E9", 9, "ORDER_DELIVERED", order_id="BLOQ"))  # ainda não saiu
+    res = simulate(orders, [make_courier("D1"), make_courier("D2", active=False)], classic_graph(), events)
+    outcomes = [h["outcome"] for h in res.history[1:]]
+    assert outcomes == ["rejected", "rejected", "rejected", "applied", "rejected", "rejected"]
+
+
+def test_unavailable_courier_releases_preassigned_order_for_replanning():
+    orders = [make_order("P1", status=S.ASSIGNED, assigned_to="D1")]
+    events = [ev("E1", 1, "COURIER_UNAVAILABLE", courier_id="D1")]
+    res = simulate(orders, [make_courier("D1"), make_courier("D2")], classic_graph(), events)
+    assert res.history[-1]["released"] == ["P1"] and res.orders["P1"].assigned_to == "D2"

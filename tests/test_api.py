@@ -194,3 +194,21 @@ def test_delivery_lifecycle_over_http(tmp_path):
     assert (done["status"], done["released"]) == ("delivered", [])
     assert [h["to"] for h in c.get("/orders/P1/history").json()] == ["pending", "assigned", "in_transit", "delivered"]
     assert c.get("/orders/NOPE/history").status_code == 404
+
+
+def test_simulating_a_committed_plan_does_not_touch_real_data(tmp_path):
+    c = client(tmp_path)
+    c.post("/plan/commit", json={"current_time": 0}, headers={"Idempotency-Key": "p"})
+    repo = c.app.state.repo
+
+    def snapshot():
+        return repo.list_orders(), repo.list_couriers(), repo.assignments(), repo.audit_events()
+
+    before = snapshot()
+    events = [
+        {"id": "E1", "time": 1, "type": "ORDER_DEPARTED", "order_id": "P1"},
+        {"id": "E2", "time": 6, "type": "ORDER_DELIVERED", "order_id": "P1"},
+    ]
+    result = c.post("/simulate", json={"events": events}).json()
+    assert result["orders"]["P1"]["status"] == "delivered"
+    assert snapshot() == before

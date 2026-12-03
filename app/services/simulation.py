@@ -6,6 +6,9 @@ Modelo (simplificações documentadas no README):
 * Após cada evento APLICADO, os pedidos pendentes são replanejados com ``assign_orders`` usando somente
   entregadores ativos e ociosos (sem pedidos atribuídos/em trânsito). O primeiro pedido da fila de um entregador
   sai imediatamente (``in_transit``); os seguintes ficam ``assigned`` até seu horário de saída.
+* Pedidos que já chegam atribuídos ficam com o entregador que têm: não são replanejados nem saem sozinhos. A saída
+  deles é o evento ``ORDER_DEPARTED`` e a conclusão, ``ORDER_DELIVERED``, com as regras da operação real
+  (``app.domain.delivery``).
 * ``COURIER_UNAVAILABLE`` libera os pedidos ``assigned`` (que ainda não saíram) para replanejamento;
   pedidos já ``in_transit`` continuam com o entregador.
 * Eventos inválidos (pedido inexistente, transição proibida...) são REGISTRADOS como ``rejected`` e não
@@ -23,6 +26,7 @@ from enum import Enum
 from typing import Any
 
 from app.config import DEFAULT_URGENT_WINDOW
+from app.domain.delivery import complete_delivery, released_by, start_delivery
 from app.domain.exceptions import (
     CourierUnavailableError,
     DuplicateOrderError,
@@ -36,7 +40,7 @@ from app.domain.models import Courier, Order, OrderStatus, with_status
 from app.domain.validation import ensure_finite_number, is_valid_unicode
 from app.logging_config import log_event
 from app.services.assignment import Assignment, AssignmentPlan, assign_orders
-from app.services.dependencies import validate_dependencies
+from app.services.dependencies import unsatisfied_dependencies, validate_dependencies
 from app.services.routing import GraphLike, RouteCache, coerce_graph
 
 log = logging.getLogger(__name__)
@@ -47,6 +51,7 @@ class EventType(str, Enum):
 
     ORDER_CREATED = "ORDER_CREATED"
     ORDER_CANCELLED = "ORDER_CANCELLED"
+    ORDER_DEPARTED = "ORDER_DEPARTED"
     ORDER_DELIVERED = "ORDER_DELIVERED"
     COURIER_UNAVAILABLE = "COURIER_UNAVAILABLE"
     COURIER_AVAILABLE = "COURIER_AVAILABLE"
@@ -81,7 +86,7 @@ class Event:
             if "order" not in data:
                 raise ValidationError(f"evento {eid!r}: ORDER_CREATED exige o campo 'order'")
             return cls(eid, t, etype, order=Order.from_dict(data["order"]))
-        key = "order_id" if etype in (EventType.ORDER_CANCELLED, EventType.ORDER_DELIVERED) else "courier_id"
+        key = "courier_id" if etype in (EventType.COURIER_UNAVAILABLE, EventType.COURIER_AVAILABLE) else "order_id"
         if not isinstance(data.get(key), str):
             raise ValidationError(f"evento {eid!r}: {etype.value} exige o campo '{key}'")
         return cls(eid, t, etype, **{key: data[key]})
@@ -178,12 +183,16 @@ class _Simulator:
             raise UnknownCourierError(f"entregador {cid!r} não existe")
         return self.couriers[cid]
 
+    def _start(self, o: Order) -> None:
+        pending = unsatisfied_dependencies(o, self.orders)
+        self.orders[o.id] = start_delivery(o, self.couriers.get(o.assigned_to or ""), pending)
+
     def _dispatch(self, t: float) -> None:
         """Pedidos ``assigned`` cujo horário de saída já chegou passam a ``in_transit``."""
         for oid in sorted(self.plan):
             o = self.orders[oid]
             if o.status is OrderStatus.ASSIGNED and self.plan[oid].departure <= t:
-                self.orders[oid] = with_status(o, OrderStatus.IN_TRANSIT)
+                self._start(o)
 
     def replan(self, t: float) -> AssignmentPlan:
         """Reatribui pedidos pendentes a entregadores ativos e ociosos."""
@@ -237,13 +246,20 @@ class _Simulator:
             self.plan.pop(o.id, None)
             return f"pedido {o.id} cancelado", []
 
+        if ev.type is EventType.ORDER_DEPARTED:
+            o = self._order(ev.order_id)
+            self._start(o)
+            return f"pedido {o.id} saiu para entrega", []
+
         if ev.type is EventType.ORDER_DELIVERED:
             o = self._order(ev.order_id)
-            delivered = with_status(o, OrderStatus.DELIVERED)  # valida antes de mexer em qualquer estado
-            courier = self.couriers.get(o.assigned_to or "")
-            if courier is not None:  # o entregador agora está no destino e livre
-                self.couriers[courier.id] = replace(courier, location=o.destination, available_at=t)
+            delivered, courier = complete_delivery(o, self.couriers.get(o.assigned_to or ""), t)
+            if courier is not None:
+                self.couriers[courier.id] = courier
             self.orders[o.id] = delivered
+            done = {oid for oid, other in self.orders.items() if other.status is OrderStatus.DELIVERED}
+            for released_order in released_by(o.id, self.orders.values(), done):
+                self.orders[released_order.id] = released_order
             self.plan.pop(o.id, None)
             return f"pedido {o.id} entregue", []
 

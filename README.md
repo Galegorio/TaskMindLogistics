@@ -207,6 +207,7 @@ A integridade dos dados não depende apenas das regras da aplicação: o própri
 A simulação processa eventos em ordem cronológica, utilizando o horário e a posição original como critérios de desempate.
 
 - Eventos repetidos são ignorados pelo identificador.
+- Pedidos já atribuídos (por exemplo, após `/plan/commit`) mantêm o entregador: a saída é simulada com `ORDER_DEPARTED` e a conclusão com `ORDER_DELIVERED`, pelas mesmas regras da operação real e sem alterar os dados gravados.
 - Eventos inválidos são registrados como rejeitados, sem interromper toda a simulação.
 - Após cada evento aplicado, as atribuições são replanejadas.
 - Entregadores indisponíveis liberam pedidos ainda não iniciados; pedidos em trânsito continuam.
