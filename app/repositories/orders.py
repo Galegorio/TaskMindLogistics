@@ -609,6 +609,8 @@ class OrderRepository:
         ensure_transition(order.id, order.status, OrderStatus.ASSIGNED)
         if not courier.active:
             raise CourierUnavailableError(f"entregador {courier_id!r} está inativo")
+        if conn.execute("SELECT 1 FROM orders WHERE assigned_to=? AND status='in_transit'", (courier_id,)).fetchone():
+            raise CourierUnavailableError(f"entregador {courier_id!r} está em trânsito; aguarde a conclusão da entrega")
 
         pendentes = self._pending_dependencies(conn, order)
         if pendentes:

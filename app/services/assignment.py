@@ -9,6 +9,8 @@ Decisões e limitações (também no README):
 * Cada entregador leva uma carga única por rodada: a soma dos pesos atribuídos (mais a carga já
   comprometida) não pode passar da capacidade. Os pedidos de um entregador são entregues em sequência:
   após cada atribuição ele "se move" para o destino e fica pronto no horário estimado de chegada.
+* Quem já saiu para entrega só recebe pedidos novos depois de concluir; quem tem pedidos atribuídos, mas ainda não
+  saiu, pode receber mais.
 * Prazo impossível NÃO bloqueia a atribuição: o pedido é atribuído ao entregador mais rápido e marcado
   ``late=True`` (risco sinalizado). Só fica sem atribuição se nenhum entregador for elegível.
 """
@@ -94,6 +96,7 @@ def assign_orders(
     ranked = rank_orders(olist, current_time, urgent_window)
     blocked = find_blocked(olist)
 
+    on_the_road = {o.assigned_to for o in olist if o.status is OrderStatus.IN_TRANSIT}
     committed: dict[str, float] = defaultdict(float)
     for o in olist:
         if o.status in COMMITTED_STATUSES and o.assigned_to:
@@ -105,7 +108,7 @@ def assign_orders(
         if c.id in seen:
             raise ValidationError(f"ID de entregador duplicado: {c.id!r}")
         seen.add(c.id)
-        if c.active and c.available_at <= current_time:
+        if c.active and c.available_at <= current_time and c.id not in on_the_road:
             states[c.id] = _CourierState(c.location, current_time, c.capacity - committed[c.id])
     courier_ids = sorted(states)
 

@@ -150,12 +150,34 @@ def test_concurrent_starts_and_deliveries_apply_once(repo, same_key):
     assert len(repo.order_history("P1")) == 4
 
 
-def test_capacity_is_held_in_transit_and_freed_on_delivery(repo):
+def test_courier_on_the_road_gets_no_new_orders_until_delivery(repo):
+    repo.add_order(make_order("P2", weight=1))
+    repo.add_order(make_order("P3", weight=1))
+
+    def planned():
+        plan = assign_orders(repo.list_orders(), repo.list_couriers(), classic_graph(), 5)
+        return [a.order_id for a in plan.assignments]
+
+    repo.process_order("P1", "D1", "a")
+    assert planned() == ["P2", "P3"]  # ainda não saiu: pode receber mais
+    repo.process_order("P2", "D1", "b")
+    repo.start_delivery("P1", "s")
+    assert planned() == []
+    with pytest.raises(CourierUnavailableError, match="em trânsito"):
+        repo.process_order("P3", "D1", "c")  # saiu depois de o plano ser calculado
+    repo.start_delivery("P2", "s2")  # o que já estava na carga pode sair
+    repo.complete_delivery("P1", 5, "d")
+    assert planned() == []
+    repo.complete_delivery("P2", 5, "d2")
+    assert planned() == ["P3"]
+
+
+def test_capacity_is_held_until_delivery(repo):
     repo.add_order(make_order("P2", weight=6))
     repo.process_order("P1", "D1", "a")
-    repo.start_delivery("P1", "s")
     with pytest.raises(CapacityExceededError):
         repo.process_order("P2", "D1", "b")
+    repo.start_delivery("P1", "s")
     repo.complete_delivery("P1", 5, "d")
     assert repo.process_order("P2", "D1", "b").status == "assigned"
 

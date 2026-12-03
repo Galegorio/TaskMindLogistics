@@ -455,6 +455,8 @@ Já `/plan/commit` confirma as atribuições utilizando `process_order`. Cada at
 
 `/plan/commit` e `/assign` apenas atribuem o pedido. A saída e a conclusão são operações próprias, atômicas e idempotentes:
 
+Quem já saiu para entrega não recebe pedidos novos até concluir; quem ainda não saiu pode receber mais, até a capacidade.
+
 1. `/start` exige entregador ativo e dependências entregues.
 2. `/deliver` libera a carga do entregador, atualiza sua posição para o destino e devolve em `released` os pedidos que deixaram de estar bloqueados.
 
