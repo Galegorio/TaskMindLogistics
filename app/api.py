@@ -83,7 +83,7 @@ def create_app(settings: Settings | None = None) -> Any:
 
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level, settings.log_json)
-    repo = OrderRepository(settings.db_path)
+    repo = OrderRepository(settings.db_path, settings.retention_days)
     window = settings.urgent_window_minutes
     app = FastAPI(title="TaskMind Logistics", version="1.0.0")
     app.state.repo = repo
@@ -149,32 +149,36 @@ def create_app(settings: Settings | None = None) -> Any:
     def plan_commit(body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Calcula e CONFIRMA o plano. Corpo: ``{"current_time": 100}``; cabeçalho ``Idempotency-Key`` obrigatório.
 
-        Cada atribuição é atômica e idempotente; o plano inteiro não é (veja ``OrderRepository.commit_plan``).
+        O plano é calculado, confirmado e gravado numa só transação. Repetir a chave devolve o resultado original.
         """
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
-        now = ensure_finite_number(body.get("current_time"), "current_time")
-        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), now, urgent_window=window)
-        results = repo.commit_plan([(a.order_id, a.courier_id) for a in p.assignments], idempotency_key)
-        return {"dry_run": False, "plan": _plan_body(p), "results": results}
+        now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        roads = graph()
+
+        def planner(orders: list[Order], couriers: list[Courier]) -> dict[str, Any]:
+            return _plan_body(assign_orders(orders, couriers, roads, now, urgent_window=window))
+
+        return {"dry_run": False, **repo.commit_plan(planner, now, idempotency_key)}
 
     @app.post("/orders/{order_id}/assign")
     def assign(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
-        """Cabeçalho obrigatório ``Idempotency-Key``; corpo: ``{"courier_id": "D01"}``."""
+        """Cabeçalho obrigatório ``Idempotency-Key``; corpo: ``{"courier_id": "D01"}`` (``current_time`` opcional)."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         courier_id = body.get("courier_id")
         if not isinstance(courier_id, str) or not is_valid_unicode(courier_id):
             raise ValidationError("campo 'courier_id' é obrigatório")
-        r = repo.process_order(order_id, courier_id, idempotency_key)
+        r = repo.process_order(order_id, courier_id, idempotency_key, body.get("current_time"))
         return _result_body(r)
 
     @app.post("/orders/{order_id}/start")
-    def start(order_id: str, idempotency_key: str | None = Header(None)) -> dict:
-        """Registra a saída para entrega de um pedido atribuído. Cabeçalho ``Idempotency-Key`` obrigatório."""
+    def start(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
+        """Registra a saída. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 100}``."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
-        return _result_body(repo.start_delivery(order_id, idempotency_key))
+        now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        return _result_body(repo.start_delivery(order_id, now, idempotency_key))
 
     @app.post("/orders/{order_id}/deliver")
     def deliver(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
@@ -187,8 +191,13 @@ def create_app(settings: Settings | None = None) -> Any:
 
     @app.get("/orders/{order_id}/history")
     def history(order_id: str) -> list[dict]:
-        """Transições de status com instante (UTC) e entregador responsável."""
+        """Transições de status com instante do registro (UTC) e entregador responsável."""
         return repo.order_history(order_id)
+
+    @app.get("/orders/{order_id}/times")
+    def times(order_id: str) -> dict:
+        """Horários operacionais (minutos): atribuição, chegada prevista, saída e entrega."""
+        return repo.delivery_times(order_id)
 
     @app.post("/orders/{order_id}/cancel")
     def cancel(order_id: str) -> dict:

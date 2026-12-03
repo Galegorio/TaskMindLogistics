@@ -15,6 +15,7 @@ DEFAULT_URGENT_WINDOW = 30.0  # minutos até o prazo para um pedido ser "urgente
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off"}
+DEFAULT_RETENTION_DAYS = 90  # chaves de idempotência e tentativas repetidas/recusadas
 DEFAULT_TASKMIND_API_URL = "http://localhost:8080"
 DEFAULT_TASKMIND_API_TIMEOUT = 5.0  # segundos
 DEFAULT_TASKMIND_API_EPOCH = "2026-01-01T00:00:00Z"  # instante que corresponde ao minuto 0 do Logistics
@@ -44,6 +45,13 @@ def _parse_window(name: str, raw: object) -> float:
         return float(ensure_finite_number(float(raw), name, minimum=0))  # type: ignore[arg-type]
     except (TypeError, ValueError, ValidationError) as exc:
         raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número finito >= 0, em minutos)") from exc
+
+
+def _parse_days(name: str, raw: object) -> int:
+    text = str(raw).strip()
+    if isinstance(raw, bool) or not (text.isascii() and text.isdigit()) or len(text) > 5:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número inteiro de dias, de 0 a 99999)")
+    return int(text)
 
 
 def _parse_url(name: str, raw: object) -> str:
@@ -84,7 +92,7 @@ class Settings:
     """Configurações da aplicação (validadas na criação).
 
     Variáveis de ambiente: TASKMIND_DB_PATH, TASKMIND_DATA_DIR, TASKMIND_LOG_LEVEL,
-    TASKMIND_LOG_JSON (0/1) e TASKMIND_URGENT_WINDOW (minutos). Integração opcional com a TaskMindAPI:
+    TASKMIND_LOG_JSON (0/1), TASKMIND_URGENT_WINDOW (minutos) e TASKMIND_RETENTION_DAYS. Integração opcional com a TaskMindAPI:
     TASKMIND_API_ENABLED (padrão desligada), TASKMIND_API_URL, TASKMIND_API_TIMEOUT (segundos) e
     TASKMIND_API_EPOCH (instante do minuto 0). Valores inválidos levantam ``ConfigurationError`` citando a variável.
     """
@@ -98,12 +106,14 @@ class Settings:
     taskmind_api_url: str = DEFAULT_TASKMIND_API_URL
     taskmind_api_timeout: float = DEFAULT_TASKMIND_API_TIMEOUT
     taskmind_api_epoch: str = DEFAULT_TASKMIND_API_EPOCH
+    retention_days: int = DEFAULT_RETENTION_DAYS
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "log_level", _parse_log_level("log_level", str(self.log_level)))
         object.__setattr__(
             self, "urgent_window_minutes", _parse_window("urgent_window_minutes", self.urgent_window_minutes)
         )
+        object.__setattr__(self, "retention_days", _parse_days("retention_days", self.retention_days))
         if not isinstance(self.log_json, bool):
             raise ConfigurationError(f"log_json deve ser booleano (recebido {self.log_json!r})")
         if not isinstance(self.taskmind_api_enabled, bool):
@@ -122,6 +132,9 @@ class Settings:
             db_path=Path(env.get("TASKMIND_DB_PATH", _ROOT / "taskmind.db")),
             data_dir=Path(env.get("TASKMIND_DATA_DIR", _ROOT / "data")),
             log_level=_parse_log_level("TASKMIND_LOG_LEVEL", env.get("TASKMIND_LOG_LEVEL", "INFO")),
+            retention_days=_parse_days(
+                "TASKMIND_RETENTION_DAYS", env.get("TASKMIND_RETENTION_DAYS", DEFAULT_RETENTION_DAYS)
+            ),
             log_json=_parse_bool("TASKMIND_LOG_JSON", env.get("TASKMIND_LOG_JSON", "1")),
             urgent_window_minutes=_parse_window(
                 "TASKMIND_URGENT_WINDOW", env.get("TASKMIND_URGENT_WINDOW", DEFAULT_URGENT_WINDOW)

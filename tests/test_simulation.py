@@ -418,3 +418,28 @@ def test_unavailable_courier_releases_preassigned_order_for_replanning():
     events = [ev("E1", 1, "COURIER_UNAVAILABLE", courier_id="D1")]
     res = simulate(orders, [make_courier("D1"), make_courier("D2")], classic_graph(), events)
     assert res.history[-1]["released"] == ["P1"] and res.orders["P1"].assigned_to == "D2"
+
+
+# ----------------------------------------------------------------------------------- atrasos (L05) e liberações (L06)
+def test_queued_order_waits_for_the_actual_delivery_and_is_rescheduled():
+    orders, couriers = chain_setup()
+    orders[1] = make_order("P2", priority=4, destination="C", deadline=40)
+    late = [ev("E1", 50, "COURIER_AVAILABLE", courier_id="D2")]  # P1 deveria ter chegado em t=5
+    res = simulate(orders, couriers, classic_graph(), late)
+    assert res.orders["P1"].status is S.IN_TRANSIT and res.orders["P2"].status is S.ASSIGNED
+    assert (res.plan["P2"].departure, res.plan["P2"].eta) == (50, 57) and res.at_risk == ["P2"]
+    res = simulate(orders, couriers, classic_graph(), [*late, ev("E2", 60, "ORDER_DELIVERED", order_id="P1")])
+    assert res.orders["P2"].status is S.IN_TRANSIT and res.plan["P2"].eta == 67
+    check_invariants(res)
+
+
+def test_early_delivery_anticipates_the_next_departure():
+    orders, couriers = chain_setup()
+    res = simulate(orders, couriers, classic_graph(), [ev("E1", 2, "ORDER_DELIVERED", order_id="P1")])
+    assert res.orders["P2"].status is S.IN_TRANSIT and res.plan["P2"].departure == 2
+
+
+def test_delivery_event_reports_unblocked_orders():
+    orders = [make_order("P1"), make_order("P2", dependencies=("P1",)), make_order("P3", dependencies=("P1", "P2"))]
+    res = simulate(orders, [make_courier("D1")], classic_graph(), [ev("E1", 5, "ORDER_DELIVERED", order_id="P1")])
+    assert res.history[-1]["released"] == ["P2"]

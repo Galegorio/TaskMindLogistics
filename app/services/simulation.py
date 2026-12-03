@@ -5,7 +5,8 @@ Modelo (simplificações documentadas no README):
 * Cada evento tem um ``id``. Um ``id`` já processado é ignorado (idempotência: efeitos não se duplicam).
 * Após cada evento APLICADO, os pedidos pendentes são replanejados com ``assign_orders`` usando somente
   entregadores ativos e ociosos (sem pedidos atribuídos/em trânsito). O primeiro pedido da fila de um entregador
-  sai imediatamente (``in_transit``); os seguintes ficam ``assigned`` até seu horário de saída.
+  sai imediatamente (``in_transit``); os seguintes ficam ``assigned`` até a conclusão do anterior, e os horários
+  previstos são recalculados a cada evento.
 * Pedidos que já chegam atribuídos ficam com o entregador que têm: não são replanejados nem saem sozinhos. A saída
   deles é o evento ``ORDER_DEPARTED`` e a conclusão, ``ORDER_DELIVERED``, com as regras da operação real
   (``app.domain.delivery``).
@@ -184,15 +185,44 @@ class _Simulator:
         return self.couriers[cid]
 
     def _start(self, o: Order) -> None:
-        pending = unsatisfied_dependencies(o, self.orders)
-        self.orders[o.id] = start_delivery(o, self.couriers.get(o.assigned_to or ""), pending)
+        in_transit = (x.id for x in self.orders.values() if x.status is OrderStatus.IN_TRANSIT)
+        self.orders[o.id] = start_delivery(
+            o,
+            self.couriers.get(o.assigned_to or ""),
+            self.time,
+            pending_dependencies=unsatisfied_dependencies(o, self.orders),
+            current_delivery=next((i for i in in_transit if self.orders[i].assigned_to == o.assigned_to), None),
+        )
+
+    def _reschedule(self, t: float) -> None:
+        """Recalcula saída e ETA das filas a partir do que já aconteceu (atrasos, adiantamentos, cancelamentos)."""
+        position: dict[str, tuple[str, float]] = {}
+        for oid, a in self.plan.items():
+            if self.orders[oid].status is OrderStatus.IN_TRANSIT:
+                position[a.courier_id] = (self.orders[oid].destination, max(a.eta, t))
+        for oid, a in self.plan.items():  # o plano guarda a sequência de cada entregador
+            o = self.orders[oid]
+            if o.status is not OrderStatus.ASSIGNED:
+                continue
+            location, ready = position.get(a.courier_id, (self.couriers[a.courier_id].location, t))
+            travel = self.cache.get(location, o.destination).total_time
+            if travel is None:
+                continue
+            eta = ready + travel
+            if (a.departure, a.travel_time) != (ready, travel):
+                reason = f"horário recalculado em t={t:g}: ETA {eta:g}, prazo {o.deadline:g}"
+                late = eta > o.deadline
+                self.plan[oid] = replace(a, departure=ready, travel_time=travel, eta=eta, late=late, reason=reason)
+            position[a.courier_id] = (o.destination, eta)
 
     def _dispatch(self, t: float) -> None:
-        """Pedidos ``assigned`` cujo horário de saída já chegou passam a ``in_transit``."""
-        for oid in sorted(self.plan):
-            o = self.orders[oid]
-            if o.status is OrderStatus.ASSIGNED and self.plan[oid].departure <= t:
-                self._start(o)
+        """O próximo pedido da fila sai quando o entregador está de fato livre, não quando a previsão dizia."""
+        self._reschedule(t)
+        on_the_road = {o.assigned_to for o in self.orders.values() if o.status is OrderStatus.IN_TRANSIT}
+        for oid, a in self.plan.items():
+            if self.orders[oid].status is OrderStatus.ASSIGNED and a.courier_id not in on_the_road:
+                self._start(self.orders[oid])
+                on_the_road.add(a.courier_id)
 
     def replan(self, t: float) -> AssignmentPlan:
         """Reatribui pedidos pendentes a entregadores ativos e ociosos."""
@@ -258,10 +288,10 @@ class _Simulator:
                 self.couriers[courier.id] = courier
             self.orders[o.id] = delivered
             done = {oid for oid, other in self.orders.items() if other.status is OrderStatus.DELIVERED}
-            for released_order in released_by(o.id, self.orders.values(), done):
-                self.orders[released_order.id] = released_order
+            unblocked = {r.id: r for r in released_by(o.id, self.orders.values(), done)}
+            self.orders.update(unblocked)
             self.plan.pop(o.id, None)
-            return f"pedido {o.id} entregue", []
+            return f"pedido {o.id} entregue; {len(unblocked)} pedido(s) desbloqueado(s)", sorted(unblocked)
 
         c = self._courier(ev.courier_id)
         if ev.type is EventType.COURIER_UNAVAILABLE:

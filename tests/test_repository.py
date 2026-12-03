@@ -127,7 +127,7 @@ def test_dependencies_block_assignment_until_delivered(repo):
     with pytest.raises(OrderBlockedError, match="P1"):
         repo.process_order("P2", "D2", "x")
     repo.process_order("P1", "D1", "a")
-    repo.start_delivery("P1", "s")
+    repo.start_delivery("P1", 0, "s")
     repo.complete_delivery("P1", 10, "d")
     assert repo.process_order("P2", "D2", "y").status == "assigned"
 
@@ -149,7 +149,7 @@ def test_invalid_transitions_are_rejected(repo):
     repo.process_order("P1", "D1", "a")
     with pytest.raises(InvalidTransitionError):
         repo.transition("P1", S.DELIVERED)  # assigned -> delivered (falta in_transit)
-    repo.start_delivery("P1", "s")
+    repo.start_delivery("P1", 0, "s")
     with pytest.raises(InvalidTransitionError):
         repo.transition("P1", S.CANCELLED)  # em trânsito não cancela
     repo.complete_delivery("P1", 10, "d")
@@ -302,7 +302,7 @@ def test_blocked_order_can_be_assigned_once_dependencies_are_delivered(repo):
     with pytest.raises(OrderBlockedError):
         repo.process_order("PB", "D2", "x")  # dependência ainda pendente
     repo.process_order("P1", "D1", "a")
-    repo.start_delivery("P1", "s")
+    repo.start_delivery("P1", 0, "s")
     repo.complete_delivery("P1", 10, "d")
     assert repo.process_order("PB", "D2", "y").status == "assigned"
     assert repo.get_order("PB").status is S.ASSIGNED and repo.get_order("PB").assigned_to == "D2"
@@ -319,35 +319,115 @@ def test_ping_ok_and_failure_is_reported_as_domain_error(repo, tmp_path):
         broken.ping()
 
 
-def test_commit_plan_assigns_each_order_and_is_idempotent(repo):
+def planner(*pairs):
+    """Planejador fixo, que também conta quantas vezes foi chamado."""
+    calls = []
+
+    def plan(orders, couriers):
+        calls.append(len(orders))
+        return {"assignments": [{"order_id": o, "courier_id": c, "eta": 7} for o, c in pairs]}
+
+    plan.calls = calls
+    return plan
+
+
+def test_commit_plan_is_stored_and_replayed_without_recalculating(repo):
     seed(repo)
     repo.add_order(make_order("P2"))
-    first = repo.commit_plan([("P1", "D1"), ("P2", "D2")], "plan-1")
-    assert [r["outcome"] for r in first] == ["assigned", "assigned"]
-    assert repo.assignments() == {"P1": "D1", "P2": "D2"}
-    again = repo.commit_plan([("P1", "D1"), ("P2", "D2")], "plan-1")
-    assert [r["outcome"] for r in again] == ["replayed", "replayed"]
-    assert len(events(repo, "ORDER_ASSIGNED", "P1")) == 1
+    first = repo.commit_plan(planner(("P1", "D1")), 0, "plan-1")
+    assert [r["outcome"] for r in first["results"]] == ["assigned"] and first["replayed"] is False
+    other = planner(("P2", "D2"))
+    again = OrderRepository(repo._path).commit_plan(other, 0, "plan-1")
+    assert again == {**first, "replayed": True} and other.calls == []
+    assert repo.assignments() == {"P1": "D1"}
+    assert repo.commit_plan(other, 0, "plan-2")["plan_id"] > first["plan_id"]
 
 
 def test_commit_plan_reports_rejections_without_stopping_the_rest(repo):
     seed(repo)
     repo.add_order(make_order("P2"))
-    repo.transition("P1", S.CANCELLED)  # cancelado depois do planejamento
-    results = repo.commit_plan([("P1", "D1"), ("P2", "D1")], "plan-2")
+    repo.transition("P1", S.CANCELLED)
+    results = repo.commit_plan(planner(("P1", "D1"), ("P2", "D1")), 0, "plan-2")["results"]
     assert results[0]["outcome"] == "rejected" and results[0]["error"] == "InvalidTransitionError"
     assert results[1]["outcome"] == "assigned"
-    assert repo.assignments() == {"P2": "D1"}
+    assert repo.assignments() == {"P2": "D1"} and len(events(repo, "ORDER_ASSIGN_REJECTED")) == 1
 
 
-def test_commit_plan_reusing_a_key_for_a_different_plan_is_flagged(repo):
+def test_commit_plan_reusing_a_key_for_another_time_conflicts(repo):
     seed(repo)
-    repo.commit_plan([("P1", "D1")], "k")
-    other = repo.commit_plan([("P1", "D2")], "k")
-    assert other[0]["outcome"] == "rejected" and other[0]["error"] == "IdempotencyConflictError"
-    assert repo.assignments() == {"P1": "D1"}
+    repo.commit_plan(planner(("P1", "D1")), 0, "k")
+    with pytest.raises(IdempotencyConflictError):
+        repo.commit_plan(planner(("P1", "D1")), 1, "k")
     with pytest.raises(ValidationError):
-        repo.commit_plan([("P1", "D1")], " ")
+        repo.commit_plan(planner(("P1", "D1")), 0, " ")
+
+
+def test_commit_plan_is_all_or_nothing_on_unexpected_failure(repo):
+    seed(repo)
+    repo.add_order(make_order("P2"))
+    stages = []
+
+    def boom(stage, conn):
+        stages.append(stage)
+        if stages.count("after_assignment") == 2:
+            raise RuntimeError("falha injetada")
+
+    repo._fault_hook = boom
+    plan = planner(("P1", "D1"), ("P2", "D2"))
+    with pytest.raises(RuntimeError):
+        repo.commit_plan(plan, 0, "k")
+    repo._fault_hook = None
+    assert repo.assignments() == {}
+    assert repo.commit_plan(plan, 0, "k")["replayed"] is False
+
+
+def test_concurrent_commits_with_the_same_key_create_one_plan(repo):
+    seed(repo)
+    plan = planner(("P1", "D1"))
+    with ThreadPoolExecutor(8) as pool:
+        results = list(pool.map(lambda _: repo.commit_plan(plan, 0, "k"), range(8)))
+    assert [r["replayed"] for r in results].count(False) == 1 and len(plan.calls) == 1
+    assert len({r["plan_id"] for r in results}) == 1
+
+
+# ------------------------------------------------------------------ retenção
+def _age(repo, days):
+    conn = sqlite3.connect(repo._path)
+    conn.execute("UPDATE idempotency_keys SET created_at=datetime('now', ?)", (f"-{days} days",))
+    conn.execute("UPDATE audit_log SET at=datetime('now', ?)", (f"-{days} days",))
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("retention, kept", [(30, False), (0, True), (60, True)])
+def test_expired_keys_and_attempts_are_purged_but_history_is_kept(repo, retention, kept):
+    seed(repo)
+    repo.add_order(make_order("P2"))
+    repo.process_order("P1", "D1", "old")
+    repo.process_order("P1", "D1", "old")  # ORDER_ASSIGN_REPLAYED
+    with pytest.raises(AlreadyAssignedError):
+        repo.process_order("P1", "D2", "x")  # ORDER_ASSIGN_REJECTED
+    _age(repo, 40)
+    history = repo.order_history("P1")
+    OrderRepository(repo._path, retention).process_order("P2", "D2", "new")
+    keys = {r[0] for r in raw(repo, "SELECT key FROM idempotency_keys")}
+    assert keys == ({"old", "new"} if kept else {"new"})
+    assert bool(events(repo, "ORDER_ASSIGN_REPLAYED")) is kept and bool(events(repo, "ORDER_ASSIGN_REJECTED")) is kept
+    assert repo.order_history("P1") == history and len(history) == 2
+
+
+def test_database_without_key_dates_is_migrated(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE idempotency_keys (key TEXT PRIMARY KEY, order_id TEXT NOT NULL, courier_id TEXT NOT NULL, "
+        "response TEXT NOT NULL)"
+    )
+    conn.execute("INSERT INTO idempotency_keys VALUES ('k','P1','D1','{}')")
+    conn.commit()
+    conn.close()
+    repo = OrderRepository(path)
+    assert raw(repo, "SELECT created_at IS NOT NULL FROM idempotency_keys") == [(1,)]
 
 
 def _legacy_db(path, extra_orders=()):

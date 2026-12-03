@@ -97,7 +97,8 @@ def test_plan_commit_persists_and_is_idempotent(tmp_path):
     assert first["dry_run"] is False and [x["outcome"] for x in first["results"]] == ["assigned"]
     assert c.get("/orders").json()[0]["status"] == "assigned"
     again = c.post("/plan/commit", json={"current_time": 0}, headers=h).json()
-    assert [x["outcome"] for x in again["results"]] != ["assigned"] or again["plan"]["assignments"] == []
+    assert again == {**first, "replayed": True}  # o resultado original, sem recalcular
+    assert c.post("/plan/commit", json={"current_time": 1}, headers=h).status_code == 409
     assert len([e for e in c.get("/audit").json() if e["event"] == "ORDER_ASSIGNED"]) == 1
     assert c.post("/plan/commit", json={"current_time": 0}).status_code == 422  # sem Idempotency-Key
     assert c.post("/plan/commit", json={}, headers=h).status_code == 422  # sem current_time
@@ -180,8 +181,8 @@ def test_delivery_lifecycle_over_http(tmp_path):
     courier = plan["results"][0]["courier_id"]
     assert c.get("/orders").json()[0]["status"] == "assigned"
     assert c.post("/orders/P1/deliver", json={"current_time": 5}, headers=key("d")).status_code == 409  # não saiu
-    assert c.post("/orders/P1/start").status_code == 422  # sem chave
-    assert c.post("/orders/P1/start", headers=key("s")).json() == {
+    assert c.post("/orders/P1/start", json={"current_time": 1}).status_code == 422  # sem chave
+    assert c.post("/orders/P1/start", json={"current_time": 1}, headers=key("s")).json() == {
         "order_id": "P1",
         "courier_id": courier,
         "status": "in_transit",
@@ -194,6 +195,8 @@ def test_delivery_lifecycle_over_http(tmp_path):
     assert (done["status"], done["released"]) == ("delivered", [])
     assert [h["to"] for h in c.get("/orders/P1/history").json()] == ["pending", "assigned", "in_transit", "delivered"]
     assert c.get("/orders/NOPE/history").status_code == 404
+    times = {"assigned_at": 0, "estimated_arrival_at": 5, "dispatched_at": 1, "delivered_at": 5}
+    assert c.get("/orders/P1/times").json() == times
 
 
 def test_simulating_a_committed_plan_does_not_touch_real_data(tmp_path):

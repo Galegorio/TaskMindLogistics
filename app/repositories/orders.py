@@ -17,12 +17,14 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from app.config import DEFAULT_RETENTION_DAYS
 from app.domain.delivery import complete_delivery, released_by, start_delivery
 from app.domain.exceptions import (
     AlreadyAssignedError,
@@ -82,7 +84,23 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     key TEXT PRIMARY KEY,
     order_id TEXT NOT NULL,
     courier_id TEXT NOT NULL,
-    response TEXT NOT NULL
+    response TEXT NOT NULL,
+    created_at TEXT
+);
+CREATE TABLE IF NOT EXISTS delivery_times (
+    order_id TEXT PRIMARY KEY REFERENCES orders(id),
+    assigned_at NUMERIC,
+    estimated_arrival_at NUMERIC,
+    dispatched_at NUMERIC,
+    delivered_at NUMERIC
+);
+CREATE TABLE IF NOT EXISTS delivery_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    planned_for NUMERIC NOT NULL,
+    plan TEXT NOT NULL,
+    results TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS audit_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,6 +131,13 @@ _DEDICATED_OPERATIONS = {
 #: Gancho de injeção de falhas (apenas testes): ``hook(stage, conn)`` é chamado dentro da transação.
 FaultHook = Callable[[str, sqlite3.Connection], None]
 
+#: Calcula um plano: recebe pedidos e entregadores e devolve um dicionário JSON com a lista ``assignments``
+#: (``order_id``, ``courier_id`` e, opcionalmente, ``eta``).
+Planner = Callable[[list[Order], list[Courier]], dict[str, Any]]
+
+_PURGE_INTERVAL = 24 * 3600.0  # segundos entre limpezas
+_TIME_COLUMNS = ("assigned_at", "estimated_arrival_at", "dispatched_at", "delivered_at")
+
 
 @dataclass(frozen=True)
 class ProcessResult:
@@ -128,19 +153,27 @@ class ProcessResult:
     released: tuple[str, ...] = ()
 
 
+def _utc(timestamp: str) -> str:
+    """``CURRENT_TIMESTAMP`` do SQLite em ISO-8601."""
+    return timestamp.replace(" ", "T") + "Z"
+
+
 class OrderRepository:
     """Repositório SQLite. Cada operação abre sua própria conexão (seguro entre threads)."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, retention_days: int = DEFAULT_RETENTION_DAYS):
         if str(db_path) == ":memory:":
             raise ValidationError("use um arquivo: bancos :memory: não são compartilháveis entre conexões")
         self._path = str(db_path)
         self._fault_hook: FaultHook | None = None
+        self._retention_days = retention_days
+        self._next_purge = 0.0
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
             self._migrate_orders_check(conn)
+            self._migrate_key_dates(conn)
         finally:
             conn.close()
 
@@ -190,6 +223,35 @@ class OrderRepository:
                 raise
         finally:
             conn.execute("PRAGMA foreign_keys=ON")
+
+    @staticmethod
+    def _migrate_key_dates(conn: sqlite3.Connection) -> None:
+        """Bancos antigos não datavam as chaves de idempotência: elas passam a contar a partir de agora."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if "created_at" not in {r["name"] for r in conn.execute("PRAGMA table_info(idempotency_keys)")}:
+                conn.execute("ALTER TABLE idempotency_keys ADD COLUMN created_at TEXT")
+                conn.execute("UPDATE idempotency_keys SET created_at=CURRENT_TIMESTAMP")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    def _purge_expired(self, conn: sqlite3.Connection) -> None:
+        """Apaga, no máximo uma vez por dia, chaves e registros de repetição/recusa além da retenção.
+
+        Cadastros e mudanças de status nunca são apagados: são o histórico dos pedidos. ``retention_days=0`` desliga.
+        """
+        if self._retention_days <= 0 or time.monotonic() < self._next_purge:
+            return
+        limit = (f"-{self._retention_days} days",)
+        conn.execute("DELETE FROM idempotency_keys WHERE created_at < datetime('now', ?)", limit)
+        conn.execute(
+            "DELETE FROM audit_log WHERE at < datetime('now', ?) "
+            "AND (event LIKE '%\\_REPLAYED' ESCAPE '\\' OR event LIKE '%\\_REJECTED' ESCAPE '\\')",
+            limit,
+        )
+        self._next_purge = time.monotonic() + _PURGE_INTERVAL
 
     def ping(self) -> None:
         """Verifica a conectividade com o banco (``SELECT 1``). Falha: ``DatabaseUnavailableError``."""
@@ -372,7 +434,7 @@ class OrderRepository:
             conn.close()
 
     def order_history(self, order_id: str) -> list[dict[str, Any]]:
-        """Transições do pedido em ordem cronológica: instante (UTC), status anterior, novo status e entregador.
+        """Transições do pedido em ordem cronológica: instante do registro (UTC), status anterior, novo status e entregador.
 
         Sai da trilha de auditoria, gravada na mesma transação de cada mudança de status.
         """
@@ -392,13 +454,41 @@ class OrderRepository:
             if "to" in details:  # cadastros antigos não registravam o status inicial
                 history.append(
                     {
-                        "at": r["at"].replace(" ", "T") + "Z",
+                        "recorded_at": _utc(r["at"]),
                         "from": details.get("from"),
                         "to": details["to"],
                         "courier_id": r["courier_id"],
                     }
                 )
         return history
+
+    def delivery_times(self, order_id: str) -> dict[str, float | None]:
+        """Horários operacionais do pedido, em minutos (``None`` = ainda não ocorreu ou não foi informado)."""
+        conn = self._connect()
+        try:
+            self._require_order(conn, order_id)
+            return self._times(conn, order_id)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _times(conn: sqlite3.Connection, order_id: str) -> dict[str, float | None]:
+        row = conn.execute("SELECT * FROM delivery_times WHERE order_id=?", (order_id,)).fetchone()
+        return {name: row[name] if row else None for name in _TIME_COLUMNS}
+
+    def _set_times(self, conn: sqlite3.Connection, order_id: str, **changes: float | None) -> None:
+        times = {**self._times(conn, order_id), **changes}
+        conn.execute(
+            "INSERT OR REPLACE INTO delivery_times(order_id, assigned_at, estimated_arrival_at, dispatched_at, "
+            "delivered_at) VALUES (?,?,?,?,?)",
+            (order_id, *(times[name] for name in _TIME_COLUMNS)),
+        )
+
+    @staticmethod
+    def _order_in_transit(conn: sqlite3.Connection, courier_id: str | None) -> str | None:
+        sql = "SELECT id FROM orders WHERE assigned_to=? AND status='in_transit'"
+        row = conn.execute(sql, (courier_id,)).fetchone()
+        return row["id"] if row else None
 
     # ---------------------------------------------------------------- transições
     def _require_order(self, conn: sqlite3.Connection, order_id: str) -> Order:
@@ -441,6 +531,7 @@ class OrderRepository:
         self._hook("after_update", conn)
         if after.assigned_to is None:  # libera a atribuição (capacidade e unicidade)
             conn.execute("DELETE FROM assignments WHERE order_id=?", (before.id,))
+            conn.execute("DELETE FROM delivery_times WHERE order_id=?", (before.id,))
         courier_id = after.assigned_to or before.assigned_to
         self._audit(conn, event, before.id, courier_id, key, {"from": before.status.value, "to": after.status.value})
 
@@ -490,24 +581,34 @@ class OrderRepository:
         released = tuple(data.get("released", ()))
         return ProcessResult(data["order_id"], data["courier_id"], data["status"], replayed=True, released=released)
 
-    @staticmethod
-    def _remember(conn: sqlite3.Connection, key: str, response: dict[str, Any]) -> None:
+    def _remember(self, conn: sqlite3.Connection, key: str, response: dict[str, Any]) -> None:
         conn.execute(
-            "INSERT INTO idempotency_keys(key, order_id, courier_id, response) VALUES (?,?,?,?)",
+            "INSERT INTO idempotency_keys(key, order_id, courier_id, response, created_at) "
+            "VALUES (?,?,?,?,CURRENT_TIMESTAMP)",
             (key, response["order_id"], response["courier_id"], json.dumps(response)),
         )
+        self._purge_expired(conn)
 
-    def start_delivery(self, order_id: str, idempotency_key: str) -> ProcessResult:
-        """Registra a saída para entrega (``assigned -> in_transit``). Idempotente, como ``process_order``."""
+    def start_delivery(self, order_id: str, current_time: float, idempotency_key: str) -> ProcessResult:
+        """Registra a saída (``assigned -> in_transit``) no minuto ``current_time``. Idempotente."""
+        now = float(ensure_finite_number(current_time, "current_time", minimum=0))
 
         def operation(conn: sqlite3.Connection) -> ProcessResult:
-            request = {"order_id": order_id, "status": OrderStatus.IN_TRANSIT.value}
+            request = {"order_id": order_id, "status": OrderStatus.IN_TRANSIT.value, "current_time": now}
             if (saved := self._replay(conn, "ORDER_START", idempotency_key, request)) is not None:
                 return saved
             order = self._require_order(conn, order_id)
             courier = self._find_courier(conn, order.assigned_to)
-            started = start_delivery(order, courier, self._pending_dependencies(conn, order))
+            started = start_delivery(
+                order,
+                courier,
+                now,
+                pending_dependencies=self._pending_dependencies(conn, order),
+                current_delivery=self._order_in_transit(conn, order.assigned_to),
+                assigned_at=self._times(conn, order_id)["assigned_at"],
+            )
             self._change_status(conn, order, started, idempotency_key)
+            self._set_times(conn, order_id, dispatched_at=now)
             assert started.assigned_to is not None  # invariante de in_transit
             self._remember(conn, idempotency_key, {**request, "courier_id": started.assigned_to})
             return ProcessResult(order_id, started.assigned_to, started.status.value, replayed=False)
@@ -527,8 +628,11 @@ class OrderRepository:
             if (saved := self._replay(conn, "ORDER_DELIVERY", idempotency_key, request)) is not None:
                 return saved
             order = self._require_order(conn, order_id)
-            delivered, courier = complete_delivery(order, self._find_courier(conn, order.assigned_to), now)
+            courier = self._find_courier(conn, order.assigned_to)
+            dispatched_at = self._times(conn, order_id)["dispatched_at"]
+            delivered, courier = complete_delivery(order, courier, now, dispatched_at)
             self._change_status(conn, order, delivered, idempotency_key)
+            self._set_times(conn, order_id, delivered_at=now)
             if courier is not None:
                 conn.execute(
                     "UPDATE couriers SET location=?, available_at=? WHERE id=?",
@@ -536,9 +640,13 @@ class OrderRepository:
                 )
             waiting = {
                 r["id"]: self._to_order(r)
-                for r in conn.execute("SELECT * FROM orders WHERE status IN ('pending','blocked') ORDER BY rowid")
+                for r in conn.execute(
+                    "SELECT * FROM orders WHERE status IN ('pending','blocked') "
+                    "AND EXISTS (SELECT 1 FROM json_each(orders.dependencies) WHERE value=?) ORDER BY rowid",
+                    (order_id,),
+                )
             }
-            needed = {d for o in waiting.values() if order_id in o.dependencies for d in o.dependencies}
+            needed = {d for o in waiting.values() for d in o.dependencies}
             released = released_by(order_id, waiting.values(), self._delivered_among(conn, needed))
             for o in released:
                 if o.status is not waiting[o.id].status:
@@ -550,50 +658,89 @@ class OrderRepository:
 
         return self._idempotent("ORDER_DELIVERY", order_id, None, idempotency_key, operation)
 
-    def process_order(self, order_id: str, courier_id: str, idempotency_key: str) -> ProcessResult:
+    def process_order(
+        self, order_id: str, courier_id: str, idempotency_key: str, current_time: float | None = None
+    ) -> ProcessResult:
         """Atribui ``order_id`` a ``courier_id`` de forma atômica, sem duplicidade e idempotente.
 
         * Mesma chave + mesmos parâmetros -> devolve o resultado salvo (``replayed=True``), sem reexecutar.
         * Mesma chave + parâmetros diferentes -> ``IdempotencyConflictError``.
         * Pedido já atribuído (mesmo por outra chave) -> ``AlreadyAssignedError``.
         * Falhas de regra NÃO consomem a chave: o cliente pode corrigir e tentar de novo.
+
+        ``current_time`` (minutos, opcional) fica registrado como horário da atribuição.
         """
+        if current_time is not None:
+            current_time = float(ensure_finite_number(current_time, "current_time", minimum=0))
         return self._idempotent(
             "ORDER_ASSIGN",
             order_id,
             courier_id,
             idempotency_key,
-            lambda conn: self._process_locked(conn, order_id, courier_id, idempotency_key),
+            lambda conn: self._process_locked(conn, order_id, courier_id, idempotency_key, current_time),
         )
 
-    def commit_plan(self, assignments: Iterable[tuple[str, str]], idempotency_key: str) -> list[dict[str, Any]]:
-        """Confirma um plano de distribuição: ``(order_id, courier_id)`` -> ``process_order`` por pedido.
+    def commit_plan(self, planner: Planner, current_time: float, idempotency_key: str) -> dict[str, Any]:
+        """Calcula, confirma e guarda um plano de distribuição em uma única transação.
 
-        Cada atribuição é atômica e idempotente (chave derivada ``<chave>:<order_id>``), mas o plano como um todo
-        NÃO é atômico: se um pedido for rejeitado (ex.: cancelado depois do planejamento) os demais continuam, e o
-        resultado informa o desfecho de cada um. Reenviar a mesma chave é seguro (repete sem duplicar).
+        Repetir a chave devolve o plano e os resultados ORIGINAIS (``replayed=True``), sem recalcular nem atribuir
+        pedidos novos; usá-la com outro ``current_time`` é conflito. Um pedido recusado não impede os demais: o
+        desfecho de cada um fica em ``results``. O plano gravado não muda mais; ``plan_id`` cresce a cada plano.
         """
         if not isinstance(idempotency_key, str) or not idempotency_key.strip():
             raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
-        results: list[dict[str, Any]] = []
-        for order_id, courier_id in assignments:
-            try:
-                r = self.process_order(order_id, courier_id, f"{idempotency_key}:{order_id}")
-                outcome = "replayed" if r.replayed else "assigned"
-                results.append({"order_id": order_id, "courier_id": courier_id, "outcome": outcome})
-            except TaskMindError as exc:
-                results.append(
-                    {
-                        "order_id": order_id,
-                        "courier_id": courier_id,
-                        "outcome": "rejected",
-                        "error": type(exc).__name__,
-                        "message": str(exc),
-                    }
+        now = float(ensure_finite_number(current_time, "current_time", minimum=0))
+        find = "SELECT * FROM delivery_plans WHERE idempotency_key=?"
+        with self._write_txn() as conn:
+            saved = conn.execute(find, (idempotency_key,)).fetchone()
+            replayed = saved is not None
+            if saved is None:
+                # com o lock de escrita e nada gravado ainda, estas leituras veem exatamente o estado a ser alterado
+                plan = planner(self.list_orders(), self.list_couriers())
+                results = [self._confirm(conn, a, now, idempotency_key) for a in plan["assignments"]]
+                conn.execute(
+                    "INSERT INTO delivery_plans(idempotency_key, planned_for, plan, results) VALUES (?,?,?,?)",
+                    (idempotency_key, now, json.dumps(plan), json.dumps(results)),
                 )
-        return results
+                saved = conn.execute(find, (idempotency_key,)).fetchone()
+            elif saved["planned_for"] != now:
+                raise IdempotencyConflictError(
+                    f"chave {idempotency_key!r} já usada para um plano em t={saved['planned_for']:g}"
+                )
+        return {
+            "plan_id": saved["id"],
+            "created_at": _utc(saved["created_at"]),
+            "replayed": replayed,
+            "plan": json.loads(saved["plan"]),
+            "results": json.loads(saved["results"]),
+        }
 
-    def _process_locked(self, conn: sqlite3.Connection, order_id: str, courier_id: str, key: str) -> ProcessResult:
+    def _confirm(self, conn: sqlite3.Connection, planned: dict[str, Any], now: float, plan_key: str) -> dict[str, Any]:
+        """Atribui um item do plano; se for recusado, desfaz só ele."""
+        order_id, courier_id = planned["order_id"], planned["courier_id"]
+        key = f"{plan_key}:{order_id}"
+        result = {"order_id": order_id, "courier_id": courier_id}
+        conn.execute("SAVEPOINT item")
+        try:
+            self._process_locked(conn, order_id, courier_id, key, now, planned.get("eta"))
+        except TaskMindError as exc:
+            conn.execute("ROLLBACK TO item")
+            error = {"error": type(exc).__name__, "message": str(exc)}
+            self._audit(conn, "ORDER_ASSIGN_REJECTED", order_id, courier_id, key, error)
+            return {**result, "outcome": "rejected", **error}
+        finally:
+            conn.execute("RELEASE item")
+        return {**result, "outcome": "assigned"}
+
+    def _process_locked(
+        self,
+        conn: sqlite3.Connection,
+        order_id: str,
+        courier_id: str,
+        key: str,
+        assigned_at: float | None = None,
+        eta: float | None = None,
+    ) -> ProcessResult:
         response = {"order_id": order_id, "courier_id": courier_id, "status": OrderStatus.ASSIGNED.value}
         if (saved := self._replay(conn, "ORDER_ASSIGN", key, response)) is not None:
             return saved
@@ -609,7 +756,7 @@ class OrderRepository:
         ensure_transition(order.id, order.status, OrderStatus.ASSIGNED)
         if not courier.active:
             raise CourierUnavailableError(f"entregador {courier_id!r} está inativo")
-        if conn.execute("SELECT 1 FROM orders WHERE assigned_to=? AND status='in_transit'", (courier_id,)).fetchone():
+        if self._order_in_transit(conn, courier_id) is not None:
             raise CourierUnavailableError(f"entregador {courier_id!r} está em trânsito; aguarde a conclusão da entrega")
 
         pendentes = self._pending_dependencies(conn, order)
@@ -628,6 +775,7 @@ class OrderRepository:
 
         assigned = with_status(order, OrderStatus.ASSIGNED, courier_id)
         self._change_status(conn, order, assigned, key, event="ORDER_ASSIGNED")
+        self._set_times(conn, order_id, assigned_at=assigned_at, estimated_arrival_at=eta)
         try:
             conn.execute(
                 "INSERT INTO assignments(order_id, courier_id, idempotency_key) VALUES (?,?,?)",

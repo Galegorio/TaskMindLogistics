@@ -88,3 +88,11 @@ def test_ensure_finite_number_minimum_and_passthrough():
     assert ensure_finite_number(2.5, "w") == 2.5
     with pytest.raises(ValidationError, match=">= 0"):
         ensure_finite_number(-0.001, "w", minimum=0)
+
+
+def test_retention_days():
+    assert Settings.from_env({}).retention_days == 90
+    assert Settings.from_env({"TASKMIND_RETENTION_DAYS": "0"}).retention_days == 0
+    for bad in ("-1", "1.5", "x", "", "999999"):
+        with pytest.raises(ConfigurationError, match="TASKMIND_RETENTION_DAYS"):
+            Settings.from_env({"TASKMIND_RETENTION_DAYS": bad})

@@ -417,6 +417,7 @@ As variáveis de ambiente são lidas em `app/config.py` e validadas durante a in
 | `TASKMIND_LOG_JSON` | `1` | Ativa ou desativa logs JSON. Aceita `1/0`, `true/false`, `yes/no` e `on/off`. |
 | `TASKMIND_DB_PATH` | `taskmind.db` | Caminho do arquivo SQLite. Não aceita `:memory:`. |
 | `TASKMIND_DATA_DIR` | `data/` | Diretório com os arquivos `orders.json`, `couriers.json` e `map.json`. |
+| `TASKMIND_RETENTION_DAYS` | `90` | Dias até apagar chaves de idempotência e registros de tentativas repetidas ou recusadas. `0` guarda tudo. O histórico de status nunca é apagado. |
 | `TASKMIND_API_ENABLED` | `0` | Compara o ranking local com o da TaskMindAPI (o resultado usado é sempre o local). |
 | `TASKMIND_API_URL` | `http://localhost:8080` | Endereço da TaskMindAPI. |
 | `TASKMIND_API_TIMEOUT` | `5` | Tempo limite por chamada, em segundos. |
@@ -438,18 +439,19 @@ A API é uma interface opcional construída com FastAPI.
 | `GET /ready` | Readiness: verifica se o SQLite responde; retorna `503` quando não está disponível. |
 | `POST /orders` | Cadastra um pedido. As dependências precisam já estar cadastradas (`422` caso contrário). |
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
-| `POST /plan/commit` | Calcula e confirma atribuições individualmente por meio de `process_order`. Exige `Idempotency-Key`. |
+| `POST /plan/commit` | Calcula, confirma e guarda um plano. Exige `Idempotency-Key`; repetir a chave devolve o resultado original. |
 | `POST /orders/{id}/assign` | Realiza uma atribuição individual idempotente. Exige `Idempotency-Key`. |
-| `POST /orders/{id}/start` | Registra a saída para entrega (`assigned → in_transit`). Exige `Idempotency-Key`. |
+| `POST /orders/{id}/start` | Registra a saída para entrega (`assigned → in_transit`); corpo `{"current_time": 100}`. Exige `Idempotency-Key`. |
 | `POST /orders/{id}/deliver` | Confirma a entrega (`in_transit → delivered`); corpo `{"current_time": 120}`. Exige `Idempotency-Key`. |
-| `GET /orders/{id}/history` | Transições do pedido, com instante (UTC) e entregador responsável. |
+| `GET /orders/{id}/history` | Transições do pedido, com instante do registro (`recorded_at`, UTC) e entregador responsável. |
+| `GET /orders/{id}/times` | Horários operacionais em minutos: `assigned_at`, `estimated_arrival_at`, `dispatched_at` e `delivered_at`. |
 | `POST /simulate` | Executa uma simulação com eventos e horário inicial validados. |
 
 ### Planejamento e confirmação
 
 O endpoint `/plan` apenas calcula uma proposta de distribuição e não grava as atribuições.
 
-Já `/plan/commit` confirma as atribuições utilizando `process_order`. Cada atribuição é atômica e idempotente, mas o plano inteiro não é uma única transação: rejeições são apresentadas individualmente por pedido.
+Já `/plan/commit` calcula, confirma e guarda o plano em uma única transação. Rejeições são apresentadas individualmente por pedido, e repetir a mesma chave devolve o resultado original.
 
 ### Ciclo de entrega
 
@@ -457,7 +459,7 @@ Já `/plan/commit` confirma as atribuições utilizando `process_order`. Cada at
 
 Quem já saiu para entrega não recebe pedidos novos até concluir; quem ainda não saiu pode receber mais, até a capacidade.
 
-1. `/start` exige entregador ativo e dependências entregues.
+1. `/start` exige entregador ativo, dependências entregues e nenhuma outra entrega em andamento: elas são feitas uma de cada vez.
 2. `/deliver` libera a carga do entregador, atualiza sua posição para o destino e devolve em `released` os pedidos que deixaram de estar bloqueados.
 
 Repetir a mesma chave devolve a resposta original; usá-la em outra operação ou com outros dados resulta em `409`.
@@ -466,12 +468,14 @@ Repetir a mesma chave devolve a resposta original; usá-la em outra operação o
 
 ## Limitações conhecidas
 
+- **Volume:** dependências ficam em JSON na tabela `orders`; concluir uma entrega percorre os pedidos em aberto. Antes de volumes comerciais, avaliar uma tabela `order_dependencies` indexada.
+- **Várias empresas:** o SQLite atende desenvolvimento e demonstrações. A migração para PostgreSQL deve ser avaliada quando o modelo multi-tenant estiver definido.
 - **Heurística gulosa:** a distribuição não garante o ótimo global. Em determinados cenários, uma escolha local pode prejudicar uma atribuição posterior. O sistema sinaliza os casos de risco com `late=True`.
 - **Replanejamento:** um entregador ocioso só recebe novos pedidos depois de concluir a carga atual, conforme a simplificação adotada.
 - **Cancelamento:** pedidos em trânsito não podem ser cancelados. Essa é uma regra de negócio definida na máquina de estados.
 - **Simulação:** é executada em memória; seu histórico não sobrevive a reinicializações.
 - **Idempotência persistente:** atribuir, iniciar e concluir entregas têm idempotência persistida. As demais operações possuem mecanismos próprios de segurança, conforme documentado na revisão técnica.
-- **Confirmação de planos:** cada atribuição de `POST /plan/commit` é atômica, mas o plano inteiro não é. Um pedido rejeitado não impede necessariamente a confirmação dos demais.
+- **Confirmação de planos:** o plano é gravado em uma única transação, mas um pedido recusado não impede a confirmação dos demais; o desfecho de cada um aparece em `results`.
 - **SQLite:** o projeto exige um arquivo físico para o banco, pois cada operação abre sua própria conexão. Essa decisão também permite testar concorrência entre conexões reais.
 
 ---
