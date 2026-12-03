@@ -12,7 +12,7 @@ O núcleo utiliza apenas a biblioteca padrão do Python. A API REST é uma camad
 ## Destaques
 
 - **Algoritmos:** Dijkstra com `heapq`, ordenação topológica pelo algoritmo de Kahn e alocação gulosa considerando capacidade, disponibilidade e prazos.
-- **160 testes automatizados** com pytest, incluindo concorrência, falhas injetadas em transações, testes de propriedade e oráculos independentes.
+- **Testes automatizados** com pytest, incluindo concorrência, falhas injetadas em transações, testes de propriedade e oráculos independentes.
 - **Integridade sob concorrência:** 400 requisições simultâneas para 100 pedidos resultaram em 100 atribuições e nenhuma duplicada.
 - **Integridade no banco:** máquina de estados explícita, idempotência persistida na mesma transação e restrições `CHECK` e de chave primária no SQLite.
 - **Desempenho medido:** ranking de 10.000 pedidos em aproximadamente 20 ms e validação de 10.000 pedidos com cerca de 30.000 dependências em aproximadamente 173 ms.
@@ -249,7 +249,7 @@ Os serviços alteram o estado dos pedidos por meio de `with_status`, que valida 
 
 ## Testes e qualidade
 
-A suíte possui **160 testes automatizados** com pytest. Além dos caminhos normais, são cobertos cenários de falhas, concorrência e casos extremos.
+A suíte de testes usa pytest. Além dos caminhos normais, são cobertos cenários de falhas, concorrência e casos extremos.
 
 Entre os cenários testados:
 
@@ -415,6 +415,10 @@ As variáveis de ambiente são lidas em `app/config.py` e validadas durante a in
 | `TASKMIND_LOG_JSON` | `1` | Ativa ou desativa logs JSON. Aceita `1/0`, `true/false`, `yes/no` e `on/off`. |
 | `TASKMIND_DB_PATH` | `taskmind.db` | Caminho do arquivo SQLite. Não aceita `:memory:`. |
 | `TASKMIND_DATA_DIR` | `data/` | Diretório com os arquivos `orders.json`, `couriers.json` e `map.json`. |
+| `TASKMIND_API_ENABLED` | `0` | Compara o ranking local com o da TaskMindAPI (o resultado usado é sempre o local). |
+| `TASKMIND_API_URL` | `http://localhost:8080` | Endereço da TaskMindAPI. |
+| `TASKMIND_API_TIMEOUT` | `5` | Tempo limite por chamada, em segundos. |
+| `TASKMIND_API_EPOCH` | `2026-01-01T00:00:00Z` | Instante que corresponde ao minuto 0 do Logistics. |
 
 A CLI também aceita `--urgent-window`, que sobrepõe o valor definido em `TASKMIND_URGENT_WINDOW`.
 
@@ -430,6 +434,7 @@ A API é uma interface opcional construída com FastAPI.
 |---|---|
 | `GET /health` | Liveness: verifica se o processo responde, sem consultar o banco. |
 | `GET /ready` | Readiness: verifica se o SQLite responde; retorna `503` quando não está disponível. |
+| `POST /orders` | Cadastra um pedido. As dependências precisam já estar cadastradas (`422` caso contrário). |
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
 | `POST /plan/commit` | Calcula e confirma atribuições individualmente por meio de `process_order`. Exige `Idempotency-Key`. |
 | `POST /orders/{id}/assign` | Realiza uma atribuição individual idempotente. Exige `Idempotency-Key`. |

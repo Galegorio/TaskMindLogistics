@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import threading
@@ -360,3 +361,13 @@ def test_integration_settings_are_read_and_normalised():
 def test_invalid_integration_settings_name_the_variable(env, name):
     with pytest.raises(ConfigurationError, match=name):
         Settings.from_env(env)
+
+
+@pytest.mark.parametrize("failure", [http.client.BadStatusLine("lixo"), http.client.IncompleteRead(b"{")])
+def test_broken_http_reply_counts_as_unavailable(monkeypatch, failure):
+    def broken(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr("urllib.request.urlopen", broken)
+    with pytest.raises(TaskMindApiUnavailableError):
+        TaskMindClient("http://api", retries=0)._request("GET", "/api/health", None)

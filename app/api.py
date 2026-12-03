@@ -27,12 +27,13 @@ from app.domain.exceptions import (
     OrderBlockedError,
     TaskMindError,
     UnknownCourierError,
+    UnknownDependencyError,
     UnknownLocationError,
     UnknownOrderError,
     ValidationError,
 )
 from app.domain.models import Courier, Order, OrderStatus
-from app.domain.validation import ensure_finite_number
+from app.domain.validation import ensure_finite_number, is_valid_unicode
 from app.integrations.taskmind import experimental_rank
 from app.logging_config import configure_logging
 from app.repositories.files import load_graph
@@ -104,6 +105,11 @@ def create_app(settings: Settings | None = None) -> Any:
     @app.post("/orders", status_code=201)
     def create_order(body: dict = Body(...)) -> dict:
         order = Order.from_dict(body)
+        # Pedidos nunca são excluídos: exigir que as dependências já existam impede também ciclos. Sem isto, um único
+        # pedido com dependência inexistente faria toda simulação seguinte ser recusada, sem como corrigir pela API.
+        missing = [(order.id, d) for d in order.dependencies if repo.get_order(d) is None]
+        if missing:
+            raise UnknownDependencyError(missing)
         repo.add_order(order)
         return order.to_dict()
 
@@ -153,7 +159,7 @@ def create_app(settings: Settings | None = None) -> Any:
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         courier_id = body.get("courier_id")
-        if not isinstance(courier_id, str):
+        if not isinstance(courier_id, str) or not is_valid_unicode(courier_id):
             raise ValidationError("campo 'courier_id' é obrigatório")
         r = repo.process_order(order_id, courier_id, idempotency_key)
         return {"order_id": r.order_id, "courier_id": r.courier_id, "status": r.status, "replayed": r.replayed}

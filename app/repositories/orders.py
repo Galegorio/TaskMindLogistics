@@ -278,6 +278,8 @@ class OrderRepository:
                 self._audit(conn, "ORDER_CREATED", order.id)
         except sqlite3.IntegrityError as exc:
             raise DuplicateOrderError(f"pedido {order.id!r} já existe") from exc
+        except OverflowError as exc:  # inteiro acima de 64 bits: o SQLite não guarda
+            raise ValidationError(f"pedido {order.id!r}: número grande demais para ser gravado") from exc
 
     def add_courier(self, courier: Courier) -> None:
         """Insere um entregador."""
@@ -289,6 +291,8 @@ class OrderRepository:
                 )
         except sqlite3.IntegrityError as exc:
             raise ValidationError(f"entregador {courier.id!r} já existe") from exc
+        except OverflowError as exc:
+            raise ValidationError(f"entregador {courier.id!r}: número grande demais para ser gravado") from exc
 
     def get_order(self, order_id: str) -> Order | None:
         """Pedido por ID ou None."""
@@ -474,8 +478,8 @@ class OrderRepository:
                 raise OrderBlockedError(f"pedido {order_id!r} bloqueado: dependências não entregues {pendentes}")
 
         load = conn.execute(
-            "SELECT COALESCE(SUM(o.weight),0) FROM orders o JOIN assignments a ON a.order_id=o.id "
-            "WHERE a.courier_id=? AND o.status IN ('assigned','in_transit')",
+            "SELECT COALESCE(SUM(weight),0) FROM orders "  # inclui pedidos cadastrados já atribuídos
+            "WHERE assigned_to=? AND status IN ('assigned','in_transit')",
             (courier_id,),
         ).fetchone()[0]
         if load + order.weight > courier.capacity:

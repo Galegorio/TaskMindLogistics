@@ -33,7 +33,7 @@ from app.domain.exceptions import (
     ValidationError,
 )
 from app.domain.models import Courier, Order, OrderStatus, with_status
-from app.domain.validation import ensure_finite_number
+from app.domain.validation import ensure_finite_number, is_valid_unicode
 from app.logging_config import log_event
 from app.services.assignment import Assignment, AssignmentPlan, assign_orders
 from app.services.dependencies import validate_dependencies
@@ -69,7 +69,7 @@ class Event:
         if not isinstance(data, Mapping):
             raise ValidationError(f"evento deve ser um objeto JSON (recebido {type(data).__name__})")
         eid = data.get("id")
-        if not isinstance(eid, str) or not eid.strip():
+        if not isinstance(eid, str) or not eid.strip() or not is_valid_unicode(eid):
             raise ValidationError(f"evento sem 'id' válido: {dict(data)!r}")
         t = ensure_finite_number(data.get("time"), f"evento {eid!r}: 'time'")
         try:

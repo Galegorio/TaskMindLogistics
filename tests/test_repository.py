@@ -400,3 +400,11 @@ def test_legacy_database_with_inconsistent_rows_is_not_touched(tmp_path):
     assert "assigned_to IS NOT NULL" not in sql  # esquema antigo intacto
     assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 5  # nenhum dado perdido
     conn.close()
+
+
+def test_capacity_counts_orders_registered_already_assigned(repo):
+    repo.add_courier(make_courier("D1", capacity=10))
+    repo.add_order(make_order("P1", weight=8, status=S.ASSIGNED, assigned_to="D1"))
+    repo.add_order(make_order("P2", weight=8))
+    with pytest.raises(CapacityExceededError):
+        repo.process_order("P2", "D1", "k")

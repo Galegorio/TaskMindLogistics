@@ -1,5 +1,6 @@
 """Testes da API REST. Pulados automaticamente se FastAPI/httpx não estiverem instalados."""
 
+import json
 from pathlib import Path
 
 import pytest
@@ -142,3 +143,28 @@ def test_simulate_validates_the_body(tmp_path):
     assert "fingerprint" in c.post("/simulate", json={"events": [], "start_time": 0}).json()
     for bad in ({"events": "x"}, {"evento": []}, {"events": [{"id": "E1"}]}, {"start_time": "0"}):
         assert c.post("/simulate", json=bad).status_code == 422
+
+
+# ----------------------------------------------------------------------------------- regressões
+@pytest.mark.parametrize(
+    "field, raw",
+    [
+        ("weight", "1" + "0" * 400),  # não cabe em float
+        ("deadline", "1" + "0" * 20),  # não cabe no inteiro de 64 bits do SQLite
+        ("id", r'"P\ud800"'),  # substituto solto: não existe em UTF-8
+        ("title", r'"\ud800"'),
+    ],
+)
+def test_unstorable_values_are_422_not_500(tmp_path, field, raw):
+    c = client(tmp_path)
+    body = json.dumps({**ORDER, "id": "P2", field: "@@"}).replace('"@@"', raw)
+    r = c.post("/orders", content=body.encode(), headers={"Content-Type": "application/json"})
+    assert r.status_code == 422 and r.json()["error"] == "ValidationError"
+
+
+def test_unknown_dependency_is_rejected_and_does_not_break_simulation(tmp_path):
+    c = client(tmp_path)
+    r = c.post("/orders", json={**ORDER, "id": "P2", "dependencies": ["NOPE"]})
+    assert r.status_code == 422 and r.json()["error"] == "UnknownDependencyError"
+    assert c.post("/orders", json={**ORDER, "id": "P2", "dependencies": ["P1"]}).status_code == 201
+    assert c.post("/simulate", json={"events": []}).status_code == 200

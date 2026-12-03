@@ -6,6 +6,7 @@ conexão, timeout e respostas 5xx são repetidas até ``retries`` vezes. Erros 4
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import time
@@ -86,12 +87,16 @@ class TaskMindClient:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     content = resp.read()
             except urllib.error.HTTPError as exc:
-                text = exc.read().decode("utf-8", "replace")
                 if exc.code >= 500:
+                    exc.close()
                     last = TaskMindApiUnavailableError(f"{method} {path}: HTTP {exc.code}")
                     continue
+                try:
+                    text = exc.read().decode("utf-8", "replace")
+                except (OSError, http.client.HTTPException):  # corpo cortado: o status já diz o que importa
+                    text = ""
                 raise TaskMindApiResponseError(f"{method} {path}: HTTP {exc.code}", exc.code, text) from exc
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            except (OSError, http.client.HTTPException) as exc:  # URLError e timeouts são OSError
                 last = TaskMindApiUnavailableError(f"{method} {path}: {exc}")
                 last.__cause__ = exc
                 continue

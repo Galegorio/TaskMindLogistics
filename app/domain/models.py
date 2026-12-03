@@ -26,6 +26,7 @@ from app.domain.exceptions import (
     UnknownLocationError,
     ValidationError,
 )
+from app.domain.validation import is_finite_number, is_valid_unicode
 
 
 class OrderStatus(str, Enum):
@@ -90,12 +91,8 @@ def ensure_transition(order_id: str, current: OrderStatus | str, new: OrderStatu
         )
 
 
-def _is_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
-
 def _is_text(value: Any) -> bool:
-    return isinstance(value, str) and value != "" and value == value.strip()
+    return isinstance(value, str) and value != "" and value == value.strip() and is_valid_unicode(value)
 
 
 def _reject_unknown(data: Mapping[str, Any], allowed: Iterable[str], ctx: str) -> None:
@@ -130,17 +127,17 @@ class Order:
         if not _is_text(self.id):
             raise ValidationError(f"pedido: 'id' deve ser {_TEXT_RULE} (recebido {self.id!r})")
         ctx = f"pedido {self.id!r}"
-        if not isinstance(self.title, str):
-            raise ValidationError(f"{ctx}: 'title' deve ser texto")
+        if not isinstance(self.title, str) or not is_valid_unicode(self.title):
+            raise ValidationError(f"{ctx}: 'title' deve ser texto válido")
         if isinstance(self.priority, bool) or not isinstance(self.priority, int) or not 1 <= self.priority <= 5:
             raise ValidationError(f"{ctx}: 'priority' deve ser inteiro entre 1 e 5 (recebido {self.priority!r})")
-        if not _is_number(self.created_at) or self.created_at < 0:
+        if not is_finite_number(self.created_at) or self.created_at < 0:
             raise ValidationError(f"{ctx}: 'created_at' deve ser número >= 0 (recebido {self.created_at!r})")
-        if not _is_number(self.deadline):
+        if not is_finite_number(self.deadline):
             raise ValidationError(f"{ctx}: 'deadline' deve ser número (recebido {self.deadline!r})")
         if self.deadline < self.created_at:
             raise ValidationError(f"{ctx}: 'deadline' ({self.deadline}) anterior a 'created_at' ({self.created_at})")
-        if not _is_number(self.weight) or self.weight <= 0:
+        if not is_finite_number(self.weight) or self.weight <= 0:
             raise ValidationError(f"{ctx}: 'weight' deve ser número positivo (recebido {self.weight!r})")
         if not _is_text(self.destination):
             raise ValidationError(f"{ctx}: 'destination' deve ser {_TEXT_RULE} (recebido {self.destination!r})")
@@ -231,9 +228,9 @@ class Courier:
         ctx = f"entregador {self.id!r}"
         if not _is_text(self.location):
             raise ValidationError(f"{ctx}: 'location' deve ser {_TEXT_RULE} (recebido {self.location!r})")
-        if not _is_number(self.capacity) or self.capacity <= 0:
+        if not is_finite_number(self.capacity) or self.capacity <= 0:
             raise ValidationError(f"{ctx}: 'capacity' deve ser número positivo (recebido {self.capacity!r})")
-        if not _is_number(self.available_at) or self.available_at < 0:
+        if not is_finite_number(self.available_at) or self.available_at < 0:
             raise ValidationError(f"{ctx}: 'available_at' deve ser número >= 0 (recebido {self.available_at!r})")
         if not isinstance(self.active, bool):
             raise ValidationError(f"{ctx}: 'active' deve ser booleano (recebido {self.active!r})")
@@ -286,7 +283,7 @@ class Graph:
         """Adiciona estrada bidirecional entre ``a`` e ``b`` com o tempo de viagem ``time``."""
         self._check_name(a)
         self._check_name(b)
-        if not _is_number(time):
+        if not is_finite_number(time):
             raise ValidationError(f"estrada {a!r}-{b!r}: 'time' deve ser número finito (recebido {time!r})")
         if time < 0:
             raise NegativeWeightError(f"estrada {a!r}-{b!r} com tempo negativo ({time}); pesos devem ser >= 0")
