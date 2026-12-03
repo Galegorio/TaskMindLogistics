@@ -69,7 +69,8 @@ def experimental_rank(
     local = rank_orders(orders, current_time, settings.urgent_window_minutes)
     if not settings.taskmind_api_enabled:
         return local, None
-    client = client or TaskMindClient(settings.taskmind_api_url, settings.taskmind_api_timeout)
+    # é só uma comparação: sem repetir, a espera máxima é um tempo limite
+    client = client or TaskMindClient(settings.taskmind_api_url, settings.taskmind_api_timeout, retries=0)
     try:
         request = build_rank_request(orders, current_time, settings.urgent_window_minutes, settings.taskmind_api_epoch)
         remote = client.rank(request)

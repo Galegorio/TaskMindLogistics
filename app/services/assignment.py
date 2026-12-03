@@ -3,6 +3,7 @@
 Decisões e limitações (também no README):
 * Os pedidos são processados na ordem de ``rank_orders`` (urgentes primeiro). Para cada pedido escolhemos o
   entregador que minimiza, nesta ordem: (1) perder o prazo (0/1), (2) tempo de viagem, (3) ID do entregador.
+  Se ninguém chega no prazo, o critério (2) passa a ser o horário de chegada, que inclui a fila de cada um.
 * É GULOSA: decide pedido a pedido e nunca volta atrás. Pode, por exemplo, usar o entregador mais próximo
   em um pedido folgado e deixar um pedido seguinte sem entregador que chegue no prazo. O ótimo global é um
   problema NP-difícil (variação de VRP / atribuição com janelas de tempo); não é resolvido aqui.
@@ -11,7 +12,7 @@ Decisões e limitações (também no README):
   após cada atribuição ele "se move" para o destino e fica pronto no horário estimado de chegada.
 * Quem já saiu para entrega só recebe pedidos novos depois de concluir; quem tem pedidos atribuídos, mas ainda não
   saiu, pode receber mais, com horários previstos para depois das entregas que já assumiu.
-* Prazo impossível NÃO bloqueia a atribuição: o pedido é atribuído ao entregador mais rápido e marcado
+* Prazo impossível NÃO bloqueia a atribuição: o pedido é atribuído a quem chega antes e marcado
   ``late=True`` (risco sinalizado). Só fica sem atribuição se nenhum entregador for elegível.
 """
 
@@ -23,6 +24,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from app.config import DEFAULT_URGENT_WINDOW
+from app.domain.delivery import fits_capacity
 from app.domain.exceptions import ValidationError
 from app.domain.models import COMMITTED_STATUSES, Courier, Order, OrderStatus, with_status
 from app.logging_config import log_event
@@ -72,7 +74,8 @@ class AssignmentPlan:
 class _CourierState:
     location: str
     ready_at: float
-    remaining: float
+    load: float
+    capacity: float
 
 
 def _follow_committed_routes(
@@ -130,7 +133,7 @@ def assign_orders(
             raise ValidationError(f"ID de entregador duplicado: {c.id!r}")
         seen.add(c.id)
         if c.active and c.available_at <= current_time and c.id not in on_the_road:
-            states[c.id] = _CourierState(c.location, current_time, c.capacity - committed[c.id])
+            states[c.id] = _CourierState(c.location, current_time, committed[c.id], c.capacity)
     _follow_committed_routes(states, olist, cache, current_time, urgent_window)
     courier_ids = sorted(states)
 
@@ -149,7 +152,7 @@ def assign_orders(
         candidates = 0
         for cid in courier_ids:
             st = states[cid]
-            if st.remaining < order.weight:
+            if not fits_capacity(st.load, order.weight, st.capacity):
                 no_capacity += 1
                 continue
             if st.location not in g:
@@ -163,7 +166,7 @@ def assign_orders(
             candidates += 1
             eta = st.ready_at + travel_time
             late = eta > order.deadline
-            key = (1 if late else 0, travel_time, cid)
+            key = (1 if late else 0, eta if late else travel_time, cid)
             if best is None or key < best[0]:
                 best = (key, cid, travel_time, eta, late)
 
@@ -181,7 +184,7 @@ def assign_orders(
         if late:
             motivo = (
                 f"RISCO: ETA {eta:g} > prazo {order.deadline:g} (+{eta - order.deadline:g} min); "
-                f"era o entregador mais rápido entre {candidates} candidato(s)"
+                f"era quem chegaria antes entre {candidates} candidato(s)"
             )
         else:
             motivo = (
@@ -189,7 +192,7 @@ def assign_orders(
                 f"entre {candidates} candidato(s) no prazo, desempate por ID"
             )
         assignments.append(Assignment(order.id, cid, st.ready_at, travel, eta, late, motivo))
-        st.location, st.ready_at, st.remaining = order.destination, eta, st.remaining - order.weight
+        st.location, st.ready_at, st.load = order.destination, eta, st.load + order.weight
         if late:
             log_event(
                 log,

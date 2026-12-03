@@ -34,7 +34,8 @@ roda sem ele.
 ## Fluxo de uma atribuição
 
 1. `rank_orders` filtra pedidos elegíveis (status pendente/bloqueado e dependências entregues) e os ordena.
-2. `assign_orders` escolhe, pedido a pedido, o entregador que minimiza `(perde prazo?, tempo de viagem, id)`.
+2. `assign_orders` escolhe, pedido a pedido, o entregador que minimiza `(perde prazo?, tempo de viagem, id)`;
+   se ninguém chega no prazo, vale o horário de chegada no lugar do tempo de viagem.
 3. Na persistência, `process_order` repete as verificações dentro de uma transação e grava efeito, chave de
    idempotência e auditoria de forma atômica.
 4. `start_delivery` e `complete_delivery` (repositório) aplicam as regras de `domain/delivery.py` e gravam status,

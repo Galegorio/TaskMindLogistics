@@ -371,3 +371,15 @@ def test_broken_http_reply_counts_as_unavailable(monkeypatch, failure):
     monkeypatch.setattr("urllib.request.urlopen", broken)
     with pytest.raises(TaskMindApiUnavailableError):
         TaskMindClient("http://api", retries=0)._request("GET", "/api/health", None)
+
+
+def test_comparison_does_not_retry(monkeypatch):
+    calls = []
+
+    def hang(*_args, **_kwargs):
+        calls.append(1)
+        raise TimeoutError
+
+    monkeypatch.setattr("urllib.request.urlopen", hang)
+    settings = Settings.from_env({"TASKMIND_API_ENABLED": "1"})
+    assert experimental_rank(_orders(), 0, settings)[1] is None and len(calls) == 1

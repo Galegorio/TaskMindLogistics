@@ -6,11 +6,18 @@ devolvem o novo, sem gravar nada. Quem chama decide onde guardar o resultado.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Collection, Iterable, Sequence
 from dataclasses import replace
 
 from app.domain.exceptions import CourierUnavailableError, OrderBlockedError, UnknownCourierError, ValidationError
 from app.domain.models import Courier, Order, OrderStatus, with_status
+
+
+def fits_capacity(load: float, weight: float, capacity: float) -> bool:
+    """Se ``weight`` cabe junto da carga atual, sem recusar por arredondamento (1.1 + 2.2 dá 3.3000000000000003)."""
+    total = float(load) + weight
+    return total <= capacity or math.isclose(total, capacity, rel_tol=1e-9)
 
 
 def start_delivery(

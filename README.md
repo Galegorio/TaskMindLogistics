@@ -173,6 +173,8 @@ A distribuição utiliza uma heurística gulosa. Para cada pedido, escolhe entre
 (perde_prazo, tempo_de_viagem, id)
 ```
 
+Se ninguém chega no prazo, o horário de chegada substitui o tempo de viagem, para reduzir o atraso.
+
 A decisão considera:
 
 - Capacidade disponível.
@@ -437,7 +439,12 @@ A API é uma interface opcional construída com FastAPI.
 |---|---|
 | `GET /health` | Liveness: verifica se o processo responde, sem consultar o banco. |
 | `GET /ready` | Readiness: verifica se o SQLite responde; retorna `503` quando não está disponível. |
-| `POST /orders` | Cadastra um pedido. As dependências precisam já estar cadastradas (`422` caso contrário). |
+| `POST /orders` | Cadastra um pedido novo (`pending`). O destino precisa existir no mapa e as dependências, já estar cadastradas (`422` caso contrário). |
+| `POST /orders/{id}/release` | Devolve à fila um pedido atribuído que ainda não saiu. |
+| `DELETE /orders/{id}/dependencies/{dependência}` | Remove uma dependência antes da atribuição. Uma dependência cancelada bloqueia o pedido até ser removida. |
+| `GET /orders`, `GET /orders/{id}`, `GET /couriers` | Consultam pedidos e entregadores. `GET /orders` aceita `status`, `limit` (até 1000) e `offset`; sem eles, devolve tudo. |
+| `GET /audit` | Trilha de auditoria. Aceita `order_id`, `limit` e `offset`. |
+| `POST /couriers/{id}/availability` | `{"available_at": 120}` corrige quando o entregador fica livre (ex.: entrega concluída com horário errado). `{"active": false}` o afasta e devolve à fila os pedidos que ainda não saíram, listados em `released`. |
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
 | `POST /plan/commit` | Calcula, confirma e guarda um plano. Exige `Idempotency-Key`; repetir a chave devolve o resultado original. |
 | `POST /orders/{id}/assign` | Realiza uma atribuição individual idempotente. Exige `Idempotency-Key`. |

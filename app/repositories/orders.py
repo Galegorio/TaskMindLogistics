@@ -20,20 +20,22 @@ import sqlite3
 import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from app.config import DEFAULT_RETENTION_DAYS
-from app.domain.delivery import complete_delivery, released_by, start_delivery
+from app.domain.delivery import complete_delivery, fits_capacity, released_by, start_delivery
 from app.domain.exceptions import (
     AlreadyAssignedError,
     CapacityExceededError,
     ConcurrentModificationError,
     CourierUnavailableError,
     DatabaseUnavailableError,
+    DuplicateCourierError,
     DuplicateOrderError,
     IdempotencyConflictError,
+    InvalidTransitionError,
     OrderBlockedError,
     SchemaMigrationError,
     TaskMindError,
@@ -114,6 +116,12 @@ CREATE TABLE IF NOT EXISTS audit_log (
 """
 )
 
+#: Criados depois das migrações: reconstruir a tabela orders apaga os índices dela.
+_INDEXES = """
+CREATE INDEX IF NOT EXISTS orders_assigned_idx ON orders(assigned_to, status);
+CREATE INDEX IF NOT EXISTS audit_log_order_idx ON audit_log(order_id);
+"""
+
 _CHECK_MARK = "assigned_to IS NOT NULL"  # presente no CREATE TABLE somente a partir do esquema com o CHECK
 _INVARIANT_SQL = (
     "((status IN ('assigned','in_transit') AND assigned_to IS NOT NULL) "
@@ -135,6 +143,7 @@ FaultHook = Callable[[str, sqlite3.Connection], None]
 #: (``order_id``, ``courier_id`` e, opcionalmente, ``eta``).
 Planner = Callable[[list[Order], list[Courier]], dict[str, Any]]
 
+_LOCK_TIMEOUT = 30.0  # segundos de espera por um banco ocupado
 _PURGE_INTERVAL = 24 * 3600.0  # segundos entre limpezas
 _TIME_COLUMNS = ("assigned_at", "estimated_arrival_at", "dispatched_at", "delivered_at")
 
@@ -158,6 +167,11 @@ def _utc(timestamp: str) -> str:
     return timestamp.replace(" ", "T") + "Z"
 
 
+def _sql_limit(limit: int | None) -> int:
+    """No SQLite, LIMIT negativo significa sem limite."""
+    return -1 if limit is None else limit
+
+
 class OrderRepository:
     """Repositório SQLite. Cada operação abre sua própria conexão (seguro entre threads)."""
 
@@ -168,12 +182,26 @@ class OrderRepository:
         self._fault_hook: FaultHook | None = None
         self._retention_days = retention_days
         self._next_purge = 0.0
+        # Ao passar um banco novo para WAL, o SQLite não espera pelo lock: com vários processos iniciando juntos, os que
+        # perdem a corrida tentam de novo (a preparação pode ser repetida).
+        deadline = time.monotonic() + _LOCK_TIMEOUT
+        while True:
+            try:
+                self._prepare_database()
+                return
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+    def _prepare_database(self) -> None:
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(_SCHEMA)
             self._migrate_orders_check(conn)
             self._migrate_key_dates(conn)
+            conn.executescript(_INDEXES)
         finally:
             conn.close()
 
@@ -265,7 +293,9 @@ class OrderRepository:
             raise DatabaseUnavailableError(f"banco indisponível: {exc}") from exc
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._path, timeout=30.0, isolation_level=None)  # autocommit; transações manuais
+        conn = sqlite3.connect(
+            self._path, timeout=_LOCK_TIMEOUT, isolation_level=None
+        )  # autocommit; transações manuais
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         return conn
@@ -365,9 +395,43 @@ class OrderRepository:
                     (courier.id, courier.location, courier.capacity, courier.available_at, int(courier.active)),
                 )
         except sqlite3.IntegrityError as exc:
-            raise ValidationError(f"entregador {courier.id!r} já existe") from exc
+            raise DuplicateCourierError(f"entregador {courier.id!r} já existe") from exc
         except OverflowError as exc:
             raise ValidationError(f"entregador {courier.id!r}: número grande demais para ser gravado") from exc
+
+    def update_courier(
+        self, courier_id: str, available_at: float | None = None, active: bool | None = None
+    ) -> tuple[Courier, list[str]]:
+        """Corrige quando o entregador fica livre e/ou o afasta ou reativa; devolve também os pedidos liberados.
+
+        Como na simulação, afastar devolve à fila os pedidos que ainda não saíram; o que está em trânsito continua.
+        """
+        with self._write_txn() as conn:
+            before = self._find_courier(conn, courier_id)
+            if before is None:
+                raise UnknownCourierError(f"entregador {courier_id!r} não existe")
+            after = replace(
+                before,
+                available_at=before.available_at if available_at is None else available_at,
+                active=before.active if active is None else active,
+            )
+            conn.execute(
+                "UPDATE couriers SET available_at=?, active=? WHERE id=?",
+                (float(after.available_at), int(after.active), courier_id),
+            )
+            released: list[str] = []
+            if not after.active:
+                sql = "SELECT * FROM orders WHERE assigned_to=? AND status='assigned' ORDER BY rowid"
+                for order in [self._to_order(r) for r in conn.execute(sql, (courier_id,))]:
+                    self._change_status(conn, order, with_status(order, OrderStatus.PENDING))
+                    released.append(order.id)
+            changes = {
+                name: {"from": getattr(before, name), "to": getattr(after, name)}
+                for name in ("available_at", "active")
+                if getattr(before, name) != getattr(after, name)
+            }
+            self._audit(conn, "COURIER_UPDATED", courier_id=courier_id, details=changes)
+            return after, released
 
     def get_order(self, order_id: str) -> Order | None:
         """Pedido por ID ou None."""
@@ -378,11 +442,13 @@ class OrderRepository:
         finally:
             conn.close()
 
-    def list_orders(self) -> list[Order]:
-        """Todos os pedidos, na ordem de inserção."""
+    def list_orders(self, status: OrderStatus | None = None, limit: int | None = None, offset: int = 0) -> list[Order]:
+        """Pedidos na ordem de inserção: todos, ou só os do ``status`` e da página pedidos."""
+        where, args = ("", []) if status is None else (" WHERE status=?", [status.value])
+        sql = f"SELECT * FROM orders{where} ORDER BY rowid LIMIT ? OFFSET ?"
         conn = self._connect()
         try:
-            return [self._to_order(r) for r in conn.execute("SELECT * FROM orders ORDER BY rowid")]
+            return [self._to_order(r) for r in conn.execute(sql, (*args, _sql_limit(limit), offset))]
         finally:
             conn.close()
 
@@ -411,8 +477,10 @@ class OrderRepository:
         finally:
             conn.close()
 
-    def audit_events(self, order_id: str | None = None) -> list[dict[str, Any]]:
-        """Trilha de auditoria (opcionalmente filtrada por pedido), em ordem cronológica."""
+    def audit_events(
+        self, order_id: str | None = None, limit: int | None = None, offset: int = 0
+    ) -> list[dict[str, Any]]:
+        """Trilha de auditoria (opcionalmente de um pedido e de uma página), em ordem cronológica."""
         conn = self._connect()
         try:
             sql = "SELECT * FROM audit_log"
@@ -428,7 +496,7 @@ class OrderRepository:
                     "idempotency_key": r["idempotency_key"],
                     "details": json.loads(r["details"] or "{}"),
                 }
-                for r in conn.execute(sql + " ORDER BY id", args)
+                for r in conn.execute(sql + " ORDER BY id LIMIT ? OFFSET ?", (*args, _sql_limit(limit), offset))
             ]
         finally:
             conn.close()
@@ -553,6 +621,21 @@ class OrderRepository:
             self._change_status(conn, order, updated)
             return updated
 
+    def remove_dependency(self, order_id: str, dependency_id: str) -> Order:
+        """Remove uma dependência de um pedido ainda não atribuído (ex.: a dependência foi cancelada). Auditado."""
+        with self._write_txn() as conn:
+            order = self._require_order(conn, order_id)
+            if order.status not in (OrderStatus.PENDING, OrderStatus.BLOCKED):
+                raise InvalidTransitionError(
+                    f"pedido {order_id!r} está {order.status.value!r}: só se altera dependência antes da atribuição"
+                )
+            if dependency_id not in order.dependencies:
+                raise ValidationError(f"pedido {order_id!r} não depende de {dependency_id!r}")
+            remaining = tuple(d for d in order.dependencies if d != dependency_id)
+            conn.execute("UPDATE orders SET dependencies=? WHERE id=?", (json.dumps(remaining), order_id))
+            self._audit(conn, "ORDER_DEPENDENCY_REMOVED", order_id, details={"dependency": dependency_id})
+            return replace(order, dependencies=remaining)
+
     # ---------------------------------------------------------------- operações idempotentes
     def _idempotent(
         self, name: str, order_id: str, courier_id: str | None, key: str, operation: Callable[..., ProcessResult]
@@ -563,6 +646,8 @@ class OrderRepository:
         try:
             with self._write_txn() as conn:
                 return operation(conn)
+        except sqlite3.OperationalError:  # banco ocupado ou fora: gravar a recusa só esperaria de novo
+            raise
         except Exception as exc:
             self._audit_rejection(name, exc, order_id, courier_id, key)
             raise
@@ -672,13 +757,16 @@ class OrderRepository:
         """
         if current_time is not None:
             current_time = float(ensure_finite_number(current_time, "current_time", minimum=0))
-        return self._idempotent(
-            "ORDER_ASSIGN",
-            order_id,
-            courier_id,
-            idempotency_key,
-            lambda conn: self._process_locked(conn, order_id, courier_id, idempotency_key, current_time),
-        )
+
+        def operation(conn: sqlite3.Connection) -> ProcessResult:
+            response = {"order_id": order_id, "courier_id": courier_id, "status": OrderStatus.ASSIGNED.value}
+            if (saved := self._replay(conn, "ORDER_ASSIGN", idempotency_key, response)) is not None:
+                return saved
+            self._assign(conn, order_id, courier_id, idempotency_key, current_time)
+            self._remember(conn, idempotency_key, response)
+            return ProcessResult(order_id, courier_id, OrderStatus.ASSIGNED.value, replayed=False)
+
+        return self._idempotent("ORDER_ASSIGN", order_id, courier_id, idempotency_key, operation)
 
     def commit_plan(self, planner: Planner, current_time: float, idempotency_key: str) -> dict[str, Any]:
         """Calcula, confirma e guarda um plano de distribuição em uma única transação.
@@ -703,6 +791,7 @@ class OrderRepository:
                     (idempotency_key, now, json.dumps(plan), json.dumps(results)),
                 )
                 saved = conn.execute(find, (idempotency_key,)).fetchone()
+                self._purge_expired(conn)
             elif saved["planned_for"] != now:
                 raise IdempotencyConflictError(
                     f"chave {idempotency_key!r} já usada para um plano em t={saved['planned_for']:g}"
@@ -716,23 +805,22 @@ class OrderRepository:
         }
 
     def _confirm(self, conn: sqlite3.Connection, planned: dict[str, Any], now: float, plan_key: str) -> dict[str, Any]:
-        """Atribui um item do plano; se for recusado, desfaz só ele."""
+        """Atribui um item do plano; se for recusado, desfaz só ele. Quem garante a idempotência é o plano gravado."""
         order_id, courier_id = planned["order_id"], planned["courier_id"]
-        key = f"{plan_key}:{order_id}"
         result = {"order_id": order_id, "courier_id": courier_id}
         conn.execute("SAVEPOINT item")
         try:
-            self._process_locked(conn, order_id, courier_id, key, now, planned.get("eta"))
+            self._assign(conn, order_id, courier_id, plan_key, now, planned.get("eta"))
         except TaskMindError as exc:
             conn.execute("ROLLBACK TO item")
             error = {"error": type(exc).__name__, "message": str(exc)}
-            self._audit(conn, "ORDER_ASSIGN_REJECTED", order_id, courier_id, key, error)
+            self._audit(conn, "ORDER_ASSIGN_REJECTED", order_id, courier_id, plan_key, error)
             return {**result, "outcome": "rejected", **error}
         finally:
             conn.execute("RELEASE item")
         return {**result, "outcome": "assigned"}
 
-    def _process_locked(
+    def _assign(
         self,
         conn: sqlite3.Connection,
         order_id: str,
@@ -740,10 +828,8 @@ class OrderRepository:
         key: str,
         assigned_at: float | None = None,
         eta: float | None = None,
-    ) -> ProcessResult:
-        response = {"order_id": order_id, "courier_id": courier_id, "status": OrderStatus.ASSIGNED.value}
-        if (saved := self._replay(conn, "ORDER_ASSIGN", key, response)) is not None:
-            return saved
+    ) -> None:
+        """Confere as regras e grava a atribuição, dentro da transação de quem chama."""
         order = self._require_order(conn, order_id)
         courier = self._find_courier(conn, courier_id)
         if courier is None:
@@ -764,11 +850,11 @@ class OrderRepository:
             raise OrderBlockedError(f"pedido {order_id!r} bloqueado: dependências não entregues {pendentes}")
 
         load = conn.execute(
-            "SELECT COALESCE(SUM(weight),0) FROM orders "  # inclui pedidos cadastrados já atribuídos
+            "SELECT TOTAL(weight) FROM orders "  # TOTAL soma em ponto flutuante: SUM estoura com inteiros enormes
             "WHERE assigned_to=? AND status IN ('assigned','in_transit')",
             (courier_id,),
         ).fetchone()[0]
-        if load + order.weight > courier.capacity:
+        if not fits_capacity(load, order.weight, courier.capacity):
             raise CapacityExceededError(
                 f"entregador {courier_id!r}: carga {load:g} + {order.weight:g} excede a capacidade {courier.capacity:g}"
             )
@@ -784,9 +870,7 @@ class OrderRepository:
         except sqlite3.IntegrityError as exc:
             raise AlreadyAssignedError(f"pedido {order_id!r} já possui atribuição") from exc
         self._hook("after_assignment", conn)
-        self._remember(conn, key, response)
         log_event(log, "order_assigned", order_id=order_id, courier_id=courier_id, idempotency_key=key)
-        return ProcessResult(order_id, courier_id, OrderStatus.ASSIGNED.value, replayed=False)
 
     def _audit_rejection(self, name: str, exc: Exception, order_id: str, courier_id: str | None, key: str) -> None:
         """Registra a tentativa que falhou em transação própria (o rollback anterior não a apagou)."""

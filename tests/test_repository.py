@@ -488,3 +488,49 @@ def test_capacity_counts_orders_registered_already_assigned(repo):
     repo.add_order(make_order("P2", weight=8))
     with pytest.raises(CapacityExceededError):
         repo.process_order("P2", "D1", "k")
+
+
+def test_decimal_weights_can_fill_the_exact_capacity(repo):
+    repo.add_courier(make_courier("DX", capacity=3.3))
+    for oid, weight in (("W1", 1.1), ("W2", 2.2), ("W3", 0.001)):
+        repo.add_order(make_order(oid, weight=weight))
+    repo.process_order("W1", "DX", "w1")
+    repo.process_order("W2", "DX", "w2")
+    with pytest.raises(CapacityExceededError):
+        repo.process_order("W3", "DX", "w3")
+
+
+def test_huge_integer_weights_do_not_overflow_the_load_sum(repo):
+    repo.add_courier(make_courier("DX", capacity=1e300))
+    for i in range(3):
+        repo.add_order(make_order(f"W{i}", weight=9 * 10**18))
+        repo.process_order(f"W{i}", "DX", f"w{i}")
+
+
+def test_plan_keys_do_not_collide_with_ids_that_contain_the_separator(repo):
+    repo.add_courier(make_courier("DX"))
+    for plan_key, oid in (("k", "x:b"), ("k:x", "b")):
+        repo.add_order(make_order(oid))
+        item = {"order_id": oid, "courier_id": "DX"}
+        result = repo.commit_plan(lambda _orders, _couriers, item=item: {"assignments": [item]}, 0, plan_key)
+        assert result["results"] == [{**item, "outcome": "assigned"}]
+
+
+def test_hot_queries_use_indexes(repo):
+    for sql in (
+        "SELECT TOTAL(weight) FROM orders WHERE assigned_to='D1' AND status IN ('assigned','in_transit')",
+        "SELECT * FROM audit_log WHERE order_id='P1' ORDER BY id",
+    ):
+        assert "USING INDEX" in str(raw(repo, f"EXPLAIN QUERY PLAN {sql}"))
+
+
+def test_several_workers_can_create_the_database_at_once(tmp_path):
+    for i in range(15):
+        barrier = threading.Barrier(8)
+
+        def start(_worker, path=tmp_path / f"w{i}.db", barrier=barrier):
+            barrier.wait()
+            return OrderRepository(path).list_orders()
+
+        with ThreadPoolExecutor(8) as pool:
+            assert list(pool.map(start, range(8))) == [[]] * 8

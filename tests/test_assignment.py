@@ -237,3 +237,19 @@ def test_courier_with_unroutable_commitment_gets_no_new_orders():
     stuck = make_order("P1", destination="Z", status=OrderStatus.ASSIGNED, assigned_to="D1")
     plan = assign_orders([stuck, make_order("P2")], [make_courier("D1")], classic_graph(), 0)
     assert plan.assignments == () and [u.order_id for u in plan.unassigned] == ["P2"]
+
+
+def test_late_order_goes_to_whoever_arrives_first_not_to_the_shortest_trip():
+    queued = make_order("OLD", destination="C", status=OrderStatus.ASSIGNED, assigned_to="D1")
+    couriers = [make_courier("D1"), make_courier("D2", location="B")]
+    # D1 termina em C (t=12) e faria C->D em 3 (t=15); D2 sai de B agora e chega em 10
+    plan = assign_orders([queued, make_order("P1", destination="D", deadline=2)], couriers, classic_graph(), 0)
+    a = by_order(plan)["P1"]
+    assert (a.courier_id, a.eta, a.late) == ("D2", 10, True)
+
+
+def test_decimal_weights_can_fill_the_exact_capacity():
+    orders = [make_order("P1", weight=1.1), make_order("P2", weight=2.2)]  # 1.1 + 2.2 = 3.3000000000000003
+    assert len(assign_orders(orders, [make_courier("D1", capacity=3.3)], classic_graph(), 0).assignments) == 2
+    over = [make_order("P1", weight=1.1), make_order("P2", weight=2.201)]
+    assert len(assign_orders(over, [make_courier("D1", capacity=3.3)], classic_graph(), 0).assignments) == 1

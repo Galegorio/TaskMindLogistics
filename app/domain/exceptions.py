@@ -17,6 +17,10 @@ class DuplicateOrderError(ValidationError):
     """Dois pedidos com o mesmo ID."""
 
 
+class DuplicateCourierError(ValidationError):
+    """Dois entregadores com o mesmo ID."""
+
+
 class NegativeWeightError(ValidationError):
     """Estrada com tempo de viagem negativo (Dijkstra exige pesos >= 0)."""
 

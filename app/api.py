@@ -12,6 +12,8 @@ Contratos importantes:
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from dataclasses import asdict
 from typing import Any
 
@@ -22,6 +24,7 @@ from app.domain.exceptions import (
     ConcurrentModificationError,
     CourierUnavailableError,
     DatabaseUnavailableError,
+    DuplicateCourierError,
     DuplicateOrderError,
     IdempotencyConflictError,
     InvalidTransitionError,
@@ -40,9 +43,14 @@ from app.logging_config import configure_logging
 from app.repositories.files import load_graph
 from app.repositories.orders import OrderRepository, ProcessResult
 from app.services.assignment import AssignmentPlan, assign_orders
-from app.services.prioritization import explain_rank
+from app.services.prioritization import explain_rank, rank_orders
 from app.services.routing import shortest_path
 from app.services.simulation import SimulationRequest, simulate
+
+MAX_PAGE = 1000  # registros por página nas listagens
+MAX_OFFSET = 1_000_000_000  # cabe com folga no inteiro do SQLite
+
+log = logging.getLogger(__name__)
 
 #: Mapeamento exceção -> HTTP. A primeira correspondência vence (subclasses antes das bases).
 _HTTP_STATUS: list[tuple[type[Exception], int]] = [
@@ -50,6 +58,7 @@ _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (UnknownCourierError, 404),
     (UnknownLocationError, 404),
     (DuplicateOrderError, 409),
+    (DuplicateCourierError, 409),
     (AlreadyAssignedError, 409),
     (ConcurrentModificationError, 409),
     (InvalidTransitionError, 409),
@@ -78,8 +87,10 @@ def _result_body(r: ProcessResult) -> dict[str, Any]:
 
 def create_app(settings: Settings | None = None) -> Any:
     """Cria a aplicação FastAPI (importa FastAPI sob demanda)."""
-    from fastapi import Body, FastAPI, Header
+    from fastapi import Body, FastAPI, Header, Query
+    from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
+    from starlette.background import BackgroundTask
 
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level, settings.log_json)
@@ -91,10 +102,27 @@ def create_app(settings: Settings | None = None) -> Any:
     def graph():
         return load_graph(settings.data_dir / "map.json")
 
+    def require_location(name: str) -> None:
+        """Local fora do mapa deixaria o pedido ou o entregador fora de todo plano, sem como corrigir pela API."""
+        if name not in graph():
+            raise ValidationError(f"local {name!r} não existe no mapa")
+
     @app.exception_handler(TaskMindError)
     async def _handle(_request: Any, exc: TaskMindError) -> Any:
         status = next(code for cls, code in _HTTP_STATUS if isinstance(exc, cls))
         return JSONResponse(status_code=status, content={"error": type(exc).__name__, "message": str(exc)})
+
+    @app.exception_handler(sqlite3.OperationalError)
+    async def _handle_database(_request: Any, exc: sqlite3.OperationalError) -> Any:
+        log.error("database_error", exc_info=exc)
+        body = {"error": "DatabaseUnavailableError", "message": "banco ocupado ou indisponível; tente de novo"}
+        return JSONResponse(status_code=503, content=body)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request(_request: Any, exc: RequestValidationError) -> Any:
+        # O padrão do FastAPI repete a entrada na resposta e falha (500) se ela tiver NaN ou Unicode inválido.
+        detail = [{field: error[field] for field in ("type", "loc", "msg")} for error in exc.errors()]
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.get("/health")
     def health() -> dict[str, str]:
@@ -110,6 +138,9 @@ def create_app(settings: Settings | None = None) -> Any:
     @app.post("/orders", status_code=201)
     def create_order(body: dict = Body(...)) -> dict:
         order = Order.from_dict(body)
+        if order.status is not OrderStatus.PENDING:  # os demais estados têm operações próprias, com regras
+            raise ValidationError(f"pedido novo {order.id!r} deve nascer 'pending' (recebido {order.status.value!r})")
+        require_location(order.destination)
         # Pedidos nunca são excluídos: exigir que as dependências já existam impede também ciclos. Sem isto, um único
         # pedido com dependência inexistente faria toda simulação seguinte ser recusada, sem como corrigir pela API.
         missing = [(order.id, d) for d in order.dependencies if repo.get_order(d) is None]
@@ -119,20 +150,41 @@ def create_app(settings: Settings | None = None) -> Any:
         return order.to_dict()
 
     @app.get("/orders")
-    def list_orders() -> list[dict]:
-        return [o.to_dict() for o in repo.list_orders()]
+    def list_orders(
+        status: OrderStatus | None = None,
+        limit: int | None = Query(None, ge=1, le=MAX_PAGE),
+        offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    ) -> list[dict]:
+        return [o.to_dict() for o in repo.list_orders(status, limit, offset)]
 
     @app.post("/couriers", status_code=201)
     def create_courier(body: dict = Body(...)) -> dict:
         courier = Courier.from_dict(body)
+        require_location(courier.location)
         repo.add_courier(courier)
         return courier.to_dict()  # o que foi validado e gravado, não o corpo recebido
 
+    @app.get("/couriers")
+    def list_couriers() -> list[dict]:
+        return [c.to_dict() for c in repo.list_couriers()]
+
+    @app.post("/couriers/{courier_id:path}/availability")
+    def courier_availability(courier_id: str, body: dict = Body(...)) -> dict:
+        """Corpo: ``{"available_at": 120}`` (corrige quando fica livre) e/ou ``{"active": false}`` (afasta)."""
+        if not body or not set(body) <= {"available_at", "active"} or None in body.values():
+            raise ValidationError("informe 'available_at' e/ou 'active'")
+        courier, released = repo.update_courier(courier_id, **body)
+        return {**courier.to_dict(), "released": released}
+
     @app.get("/rank")
-    def rank(current_time: float) -> list[dict]:
-        # Com TASKMIND_API_ENABLED=1 compara com a TaskMindAPI (só log); o resultado devolvido é sempre o local.
-        ranked, _comparison = experimental_rank(repo.list_orders(), current_time, settings)
-        return [{"order": o.to_dict(), "why": explain_rank(o, current_time, window)} for o in ranked]
+    def rank(current_time: float) -> Any:
+        orders = repo.list_orders()
+        ranked = rank_orders(orders, current_time, window)
+        body = [{"order": o.to_dict(), "why": explain_rank(o, current_time, window)} for o in ranked]
+        if not settings.taskmind_api_enabled:
+            return body
+        # a comparação com a TaskMindAPI só vai para o log: roda depois da resposta, para não atrasá-la
+        return JSONResponse(body, background=BackgroundTask(experimental_rank, orders, current_time, settings))
 
     @app.get("/route")
     def route(origin: str, destination: str) -> dict:
@@ -161,7 +213,7 @@ def create_app(settings: Settings | None = None) -> Any:
 
         return {"dry_run": False, **repo.commit_plan(planner, now, idempotency_key)}
 
-    @app.post("/orders/{order_id}/assign")
+    @app.post("/orders/{order_id:path}/assign")
     def assign(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Cabeçalho obrigatório ``Idempotency-Key``; corpo: ``{"courier_id": "D01"}`` (``current_time`` opcional)."""
         if not idempotency_key:
@@ -172,7 +224,7 @@ def create_app(settings: Settings | None = None) -> Any:
         r = repo.process_order(order_id, courier_id, idempotency_key, body.get("current_time"))
         return _result_body(r)
 
-    @app.post("/orders/{order_id}/start")
+    @app.post("/orders/{order_id:path}/start")
     def start(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Registra a saída. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 100}``."""
         if not idempotency_key:
@@ -180,7 +232,7 @@ def create_app(settings: Settings | None = None) -> Any:
         now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
         return _result_body(repo.start_delivery(order_id, now, idempotency_key))
 
-    @app.post("/orders/{order_id}/deliver")
+    @app.post("/orders/{order_id:path}/deliver")
     def deliver(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Confirma a entrega. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 120}``."""
         if not idempotency_key:
@@ -189,23 +241,44 @@ def create_app(settings: Settings | None = None) -> Any:
         r = repo.complete_delivery(order_id, now, idempotency_key)
         return {**_result_body(r), "released": list(r.released)}
 
-    @app.get("/orders/{order_id}/history")
+    @app.get("/orders/{order_id:path}/history")
     def history(order_id: str) -> list[dict]:
         """Transições de status com instante do registro (UTC) e entregador responsável."""
         return repo.order_history(order_id)
 
-    @app.get("/orders/{order_id}/times")
+    @app.get("/orders/{order_id:path}/times")
     def times(order_id: str) -> dict:
         """Horários operacionais (minutos): atribuição, chegada prevista, saída e entrega."""
         return repo.delivery_times(order_id)
 
-    @app.post("/orders/{order_id}/cancel")
+    @app.get("/orders/{order_id:path}")  # depois das rotas mais específicas: o ID pode ter barras
+    def get_order(order_id: str) -> dict:
+        order = repo.get_order(order_id)
+        if order is None:
+            raise UnknownOrderError(f"pedido {order_id!r} não existe")
+        return order.to_dict()
+
+    @app.post("/orders/{order_id:path}/cancel")
     def cancel(order_id: str) -> dict:
         return repo.transition(order_id, OrderStatus.CANCELLED).to_dict()
 
+    @app.post("/orders/{order_id:path}/release")
+    def release(order_id: str) -> dict:
+        """Devolve à fila um pedido atribuído que ainda não saiu."""
+        return repo.transition(order_id, OrderStatus.PENDING).to_dict()
+
+    @app.delete("/orders/{order_id:path}/dependencies/{dependency_id:path}")
+    def remove_dependency(order_id: str, dependency_id: str) -> dict:
+        """Remove uma dependência de um pedido ainda não atribuído (ex.: a dependência foi cancelada)."""
+        return repo.remove_dependency(order_id, dependency_id).to_dict()
+
     @app.get("/audit")
-    def audit(order_id: str | None = None) -> list[dict]:
-        return repo.audit_events(order_id)
+    def audit(
+        order_id: str | None = None,
+        limit: int | None = Query(None, ge=1, le=MAX_PAGE),
+        offset: int = Query(0, ge=0, le=MAX_OFFSET),
+    ) -> list[dict]:
+        return repo.audit_events(order_id, limit, offset)
 
     @app.post("/simulate")
     def run_simulation(body: dict = Body(...)) -> dict:
