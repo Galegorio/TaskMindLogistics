@@ -118,7 +118,7 @@ class RouteCache:
     """
 
     def __init__(self, graph: GraphLike):
-        self._graph = coerce_graph(graph)
+        self.graph = coerce_graph(graph)
         self._memo: dict[tuple[str, str], Route] = {}
         self._first_destination: dict[str, str] = {}
         self._trees: dict[str, tuple[dict[str, float], dict[str, str]]] = {}
@@ -133,7 +133,7 @@ class RouteCache:
             self.hits += 1
             return self._memo[key]
         self.misses += 1
-        g = self._graph
+        g = self.graph
         for name in (origin, destination):
             if name not in g:
                 raise UnknownLocationError(f"local {name!r} não existe no mapa")

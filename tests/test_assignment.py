@@ -220,3 +220,20 @@ def test_known_limitation_greedy_can_miss_a_deadline_that_a_better_assignment_me
     assert chosen == {"P1": "D1", "P2": "D1"}  # guloso: D1 leva P1 (30 < 36) e depois P2
     assert [a.order_id for a in plan.at_risk] == ["P2"] and greedy_late == 1
     assert best_late == 0  # existe solução sem atrasos
+
+
+# ----------------------------------------------------------------------------------- rota comprometida (L02)
+def test_new_order_is_scheduled_after_the_committed_route():
+    committed = [
+        make_order("P1", priority=5, destination="B", status=OrderStatus.ASSIGNED, assigned_to="D1"),
+        make_order("P2", priority=4, destination="D", status=OrderStatus.ASSIGNED, assigned_to="D1"),
+    ]
+    new = make_order("P3", destination="B")
+    (a,) = assign_orders([*committed, new], [make_courier("D1")], classic_graph(), 100).assignments
+    assert (a.departure, a.travel_time, a.eta) == (115, 10, 125)  # A->B (5), B->D (10), D->B (10)
+
+
+def test_courier_with_unroutable_commitment_gets_no_new_orders():
+    stuck = make_order("P1", destination="Z", status=OrderStatus.ASSIGNED, assigned_to="D1")
+    plan = assign_orders([stuck, make_order("P2")], [make_courier("D1")], classic_graph(), 0)
+    assert plan.assignments == () and [u.order_id for u in plan.unassigned] == ["P2"]

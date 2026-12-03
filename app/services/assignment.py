@@ -10,7 +10,7 @@ Decisões e limitações (também no README):
   comprometida) não pode passar da capacidade. Os pedidos de um entregador são entregues em sequência:
   após cada atribuição ele "se move" para o destino e fica pronto no horário estimado de chegada.
 * Quem já saiu para entrega só recebe pedidos novos depois de concluir; quem tem pedidos atribuídos, mas ainda não
-  saiu, pode receber mais.
+  saiu, pode receber mais, com horários previstos para depois das entregas que já assumiu.
 * Prazo impossível NÃO bloqueia a atribuição: o pedido é atribuído ao entregador mais rápido e marcado
   ``late=True`` (risco sinalizado). Só fica sem atribuição se nenhum entregador for elegível.
 """
@@ -27,7 +27,7 @@ from app.domain.exceptions import ValidationError
 from app.domain.models import COMMITTED_STATUSES, Courier, Order, OrderStatus, with_status
 from app.logging_config import log_event
 from app.services.dependencies import find_blocked, index_orders
-from app.services.prioritization import rank_orders
+from app.services.prioritization import rank_key, rank_orders
 from app.services.routing import GraphLike, RouteCache, coerce_graph
 
 log = logging.getLogger(__name__)
@@ -75,6 +75,27 @@ class _CourierState:
     remaining: float
 
 
+def _follow_committed_routes(
+    states: dict[str, _CourierState], orders: list[Order], cache: RouteCache, current_time: float, urgent_window: float
+) -> None:
+    """Avança cada entregador até o fim das entregas que ele já tem, na ordem de prioridade.
+
+    Sem isso, um pedido novo seria previsto como se o entregador estivesse livre agora. Se alguma entrega já assumida
+    não tem rota, não há previsão possível e o entregador sai do planejamento.
+    """
+    queued = [o for o in orders if o.status is OrderStatus.ASSIGNED]
+    for o in sorted(queued, key=lambda o: rank_key(o, current_time, urgent_window)):
+        st = states.get(o.assigned_to or "")
+        if st is None:
+            continue
+        known = st.location in cache.graph and o.destination in cache.graph
+        travel_time = cache.get(st.location, o.destination).total_time if known else None
+        if travel_time is None:
+            del states[o.assigned_to or ""]
+            continue
+        st.location, st.ready_at = o.destination, st.ready_at + travel_time
+
+
 def assign_orders(
     orders: Iterable[Order],
     couriers: Iterable[Courier],
@@ -110,6 +131,7 @@ def assign_orders(
         seen.add(c.id)
         if c.active and c.available_at <= current_time and c.id not in on_the_road:
             states[c.id] = _CourierState(c.location, current_time, c.capacity - committed[c.id])
+    _follow_committed_routes(states, olist, cache, current_time, urgent_window)
     courier_ids = sorted(states)
 
     assignments: list[Assignment] = []
