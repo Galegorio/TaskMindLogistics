@@ -71,8 +71,7 @@ class Event:
         eid = data.get("id")
         if not isinstance(eid, str) or not eid.strip():
             raise ValidationError(f"evento sem 'id' válido: {dict(data)!r}")
-        t = data.get("time")
-        ensure_finite_number(t, f"evento {eid!r}: 'time'")
+        t = ensure_finite_number(data.get("time"), f"evento {eid!r}: 'time'")
         try:
             etype = EventType(data.get("type"))
         except ValueError:

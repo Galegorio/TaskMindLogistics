@@ -131,15 +131,16 @@ def assign_orders(
                 no_route += 1
                 continue
             route = cache.get(st.location, order.destination)
-            if not route.found:
+            travel_time = route.total_time
+            if travel_time is None:  # sem rota
                 no_route += 1
                 continue
             candidates += 1
-            eta = st.ready_at + route.total_time
+            eta = st.ready_at + travel_time
             late = eta > order.deadline
-            key = (1 if late else 0, route.total_time, cid)
+            key = (1 if late else 0, travel_time, cid)
             if best is None or key < best[0]:
-                best = (key, cid, route.total_time, eta, late)
+                best = (key, cid, travel_time, eta, late)
 
         if best is None:
             partes = []

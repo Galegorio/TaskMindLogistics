@@ -336,7 +336,8 @@ class OrderRepository:
         """Trilha de auditoria (opcionalmente filtrada por pedido), em ordem cronológica."""
         conn = self._connect()
         try:
-            sql, args = "SELECT * FROM audit_log", ()
+            sql = "SELECT * FROM audit_log"
+            args: tuple[str, ...] = ()
             if order_id is not None:
                 sql, args = sql + " WHERE order_id=?", (order_id,)
             return [
