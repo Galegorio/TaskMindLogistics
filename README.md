@@ -298,7 +298,7 @@ coverage run -m pytest
 coverage report
 ```
 
-Essas ferramentas podem ser executadas localmente. A integração contínua atual executa a suíte de testes com pytest.
+A integração contínua executa Ruff (lint e formatação), mypy e pytest; qualquer falha reprova o pipeline. As versões do Ruff e do mypy são fixas em `requirements-dev.txt`, para o resultado local ser o mesmo do CI.
 
 ---
 

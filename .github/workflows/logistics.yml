@@ -19,7 +19,16 @@ jobs:
           cache: pip
 
       - name: Instalar dependências
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
+
+      - name: Verificar lint
+        run: ruff check .
+
+      - name: Verificar formatação
+        run: ruff format --check .
+
+      - name: Verificar tipos
+        run: mypy
 
       - name: Executar testes
         run: pytest -v
