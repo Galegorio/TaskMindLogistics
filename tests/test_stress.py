@@ -82,7 +82,7 @@ def test_5000_node_map_routes_are_valid_and_obey_triangle_inequality():
         ab, bc, ac = shortest_path(g, a, b), shortest_path(g, b, c), shortest_path(g, a, c)
         assert ab.found and bc.found and ac.found
         assert ac.total_time <= ab.total_time + bc.total_time
-        assert sum(g.neighbors(x)[y] for x, y in zip(ac.path, ac.path[1:])) == ac.total_time
+        assert sum(g.neighbors(x)[y] for x, y in zip(ac.path, ac.path[1:], strict=False)) == ac.total_time
 
 
 def test_5000_node_map_with_unreachable_target_terminates():

@@ -11,7 +11,8 @@ import logging
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Optional
+from collections.abc import Callable
+from typing import Any
 
 from app.integrations.taskmind.exceptions import (
     TaskMindApiRequestError,
@@ -68,9 +69,9 @@ class TaskMindClient:
             raise TaskMindApiResponseError(f"resposta fora do contrato: {exc}") from exc
         return response
 
-    def _request(self, method: str, path: str, body: Optional[dict[str, Any]]) -> dict[str, Any]:
+    def _request(self, method: str, path: str, body: dict[str, Any] | None) -> dict[str, Any]:
         payload = None if body is None else json.dumps(body).encode("utf-8")
-        last: Optional[Exception] = None
+        last: Exception | None = None
         for attempt in range(self.retries + 1):
             if attempt:
                 self._sleep(self.backoff * attempt)

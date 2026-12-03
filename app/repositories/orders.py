@@ -17,19 +17,20 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Optional
+from typing import Any
 
 from app.domain.exceptions import (
     AlreadyAssignedError,
     CapacityExceededError,
     ConcurrentModificationError,
     CourierUnavailableError,
+    DatabaseUnavailableError,
     DuplicateOrderError,
     IdempotencyConflictError,
-    DatabaseUnavailableError,
     OrderBlockedError,
     SchemaMigrationError,
     TaskMindError,
@@ -121,7 +122,7 @@ class OrderRepository:
         if str(db_path) == ":memory:":
             raise ValidationError("use um arquivo: bancos :memory: não são compartilháveis entre conexões")
         self._path = str(db_path)
-        self._fault_hook: Optional[FaultHook] = None
+        self._fault_hook: FaultHook | None = None
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -218,10 +219,10 @@ class OrderRepository:
     def _audit(
         conn: sqlite3.Connection,
         event: str,
-        order_id: Optional[str] = None,
-        courier_id: Optional[str] = None,
-        key: Optional[str] = None,
-        details: Optional[dict[str, Any]] = None,
+        order_id: str | None = None,
+        courier_id: str | None = None,
+        key: str | None = None,
+        details: dict[str, Any] | None = None,
     ) -> None:
         conn.execute(
             "INSERT INTO audit_log(event, order_id, courier_id, idempotency_key, details) VALUES (?,?,?,?,?)",
@@ -289,7 +290,7 @@ class OrderRepository:
         except sqlite3.IntegrityError as exc:
             raise ValidationError(f"entregador {courier.id!r} já existe") from exc
 
-    def get_order(self, order_id: str) -> Optional[Order]:
+    def get_order(self, order_id: str) -> Order | None:
         """Pedido por ID ou None."""
         conn = self._connect()
         try:
@@ -306,7 +307,7 @@ class OrderRepository:
         finally:
             conn.close()
 
-    def get_courier(self, courier_id: str) -> Optional[Courier]:
+    def get_courier(self, courier_id: str) -> Courier | None:
         """Entregador por ID ou None."""
         conn = self._connect()
         try:
@@ -331,7 +332,7 @@ class OrderRepository:
         finally:
             conn.close()
 
-    def audit_events(self, order_id: Optional[str] = None) -> list[dict[str, Any]]:
+    def audit_events(self, order_id: str | None = None) -> list[dict[str, Any]]:
         """Trilha de auditoria (opcionalmente filtrada por pedido), em ordem cronológica."""
         conn = self._connect()
         try:

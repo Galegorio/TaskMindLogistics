@@ -12,7 +12,7 @@ Contratos importantes:
 from __future__ import annotations
 
 from dataclasses import asdict
-from typing import Any, Optional
+from typing import Any
 
 from app.config import Settings
 from app.domain.exceptions import (
@@ -33,11 +33,11 @@ from app.domain.exceptions import (
 )
 from app.domain.models import Courier, Order, OrderStatus
 from app.domain.validation import ensure_finite_number
+from app.integrations.taskmind import experimental_rank
 from app.logging_config import configure_logging
 from app.repositories.files import load_graph
 from app.repositories.orders import OrderRepository
 from app.services.assignment import AssignmentPlan, assign_orders
-from app.integrations.taskmind import experimental_rank
 from app.services.prioritization import explain_rank
 from app.services.routing import shortest_path
 from app.services.simulation import SimulationRequest, simulate
@@ -70,7 +70,7 @@ def _plan_body(plan: AssignmentPlan) -> dict[str, Any]:
     }
 
 
-def create_app(settings: Optional[Settings] = None) -> Any:
+def create_app(settings: Settings | None = None) -> Any:
     """Cria a aplicação FastAPI (importa FastAPI sob demanda)."""
     from fastapi import Body, FastAPI, Header
     from fastapi.responses import JSONResponse
@@ -135,7 +135,7 @@ def create_app(settings: Optional[Settings] = None) -> Any:
         return {"dry_run": True, **_plan_body(p)}
 
     @app.post("/plan/commit")
-    def plan_commit(body: dict = Body(...), idempotency_key: Optional[str] = Header(None)) -> dict:
+    def plan_commit(body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Calcula e CONFIRMA o plano. Corpo: ``{"current_time": 100}``; cabeçalho ``Idempotency-Key`` obrigatório.
 
         Cada atribuição é atômica e idempotente; o plano inteiro não é (veja ``OrderRepository.commit_plan``).
@@ -148,7 +148,7 @@ def create_app(settings: Optional[Settings] = None) -> Any:
         return {"dry_run": False, "plan": _plan_body(p), "results": results}
 
     @app.post("/orders/{order_id}/assign")
-    def assign(order_id: str, body: dict = Body(...), idempotency_key: Optional[str] = Header(None)) -> dict:
+    def assign(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Cabeçalho obrigatório ``Idempotency-Key``; corpo: ``{"courier_id": "D01"}``."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
@@ -163,7 +163,7 @@ def create_app(settings: Optional[Settings] = None) -> Any:
         return repo.transition(order_id, OrderStatus.CANCELLED).to_dict()
 
     @app.get("/audit")
-    def audit(order_id: Optional[str] = None) -> list[dict]:
+    def audit(order_id: str | None = None) -> list[dict]:
         return repo.audit_events(order_id)
 
     @app.post("/simulate")

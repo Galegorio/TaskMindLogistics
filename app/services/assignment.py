@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
 
+from app.config import DEFAULT_URGENT_WINDOW
 from app.domain.exceptions import ValidationError
 from app.domain.models import COMMITTED_STATUSES, Courier, Order, OrderStatus, with_status
-from app.config import DEFAULT_URGENT_WINDOW
 from app.logging_config import log_event
 from app.services.dependencies import find_blocked, index_orders
 from app.services.prioritization import rank_orders
@@ -78,7 +78,7 @@ def assign_orders(
     couriers: Iterable[Courier],
     graph: GraphLike,
     current_time: float,
-    route_cache: Optional[RouteCache] = None,
+    route_cache: RouteCache | None = None,
     urgent_window: float = DEFAULT_URGENT_WINDOW,
 ) -> AssignmentPlan:
     """Atribui pedidos elegíveis a entregadores ativos e disponíveis (``available_at <= current_time``).
@@ -120,7 +120,7 @@ def assign_orders(
             continue
 
         no_capacity = no_route = 0
-        best: Optional[tuple[tuple, str, float, float, bool]] = None
+        best: tuple[tuple, str, float, float, bool] | None = None
         candidates = 0
         for cid in courier_ids:
             st = states[cid]

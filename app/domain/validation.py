@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+from typing import Any
 
 from app.domain.exceptions import ValidationError
 
 
-def ensure_finite_number(value: Any, name: str, minimum: Optional[float] = None) -> float:
+def ensure_finite_number(value: Any, name: str, minimum: float | None = None) -> float:
     """Garante número finito (int/float, nunca bool/NaN/inf) e, opcionalmente, ``>= minimum``.
 
     Sem isso, ``NaN`` faz toda comparação ser falsa e a ordenação deixa de ser determinística, e ``None``/texto

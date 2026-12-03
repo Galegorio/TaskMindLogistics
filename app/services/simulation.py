@@ -17,10 +17,12 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any
 
+from app.config import DEFAULT_URGENT_WINDOW
 from app.domain.exceptions import (
     CourierUnavailableError,
     DuplicateOrderError,
@@ -30,7 +32,6 @@ from app.domain.exceptions import (
     UnknownOrderError,
     ValidationError,
 )
-from app.config import DEFAULT_URGENT_WINDOW
 from app.domain.models import Courier, Order, OrderStatus, with_status
 from app.domain.validation import ensure_finite_number
 from app.logging_config import log_event
@@ -58,12 +59,12 @@ class Event:
     id: str
     time: float
     type: EventType
-    order: Optional[Order] = None
-    order_id: Optional[str] = None
-    courier_id: Optional[str] = None
+    order: Order | None = None
+    order_id: str | None = None
+    courier_id: str | None = None
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Event":
+    def from_dict(cls, data: Mapping[str, Any]) -> Event:
         """Valida e constrói um evento a partir de JSON."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"evento deve ser um objeto JSON (recebido {type(data).__name__})")
@@ -168,12 +169,12 @@ class _Simulator:
         if missing:
             raise UnknownDependencyError(missing)
 
-    def _order(self, oid: Optional[str]) -> Order:
+    def _order(self, oid: str | None) -> Order:
         if oid not in self.orders:
             raise UnknownOrderError(f"pedido {oid!r} não existe")
         return self.orders[oid]
 
-    def _courier(self, cid: Optional[str]) -> Courier:
+    def _courier(self, cid: str | None) -> Courier:
         if cid not in self.couriers:
             raise UnknownCourierError(f"entregador {cid!r} não existe")
         return self.couriers[cid]
@@ -311,7 +312,7 @@ class SimulationRequest:
     start_time: float = 0
 
     @classmethod
-    def from_dict(cls, data: Any) -> "SimulationRequest":
+    def from_dict(cls, data: Any) -> SimulationRequest:
         """Valida a estrutura inteira ANTES de qualquer simulação (campos desconhecidos, tipos e cada evento)."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"requisição de simulação deve ser um objeto JSON (recebido {type(data).__name__})")

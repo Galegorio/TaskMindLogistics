@@ -94,7 +94,7 @@ def test_matches_floyd_warshall_on_random_graphs_including_disconnected():
             else:
                 assert r.found and r.total_time == ref[(a, b)]
                 assert r.path[0] == a and r.path[-1] == b
-                assert sum(g.neighbors(x)[y] for x, y in zip(r.path, r.path[1:])) == r.total_time
+                assert sum(g.neighbors(x)[y] for x, y in zip(r.path, r.path[1:], strict=False)) == r.total_time
 
 
 class CountingGraph(Graph):

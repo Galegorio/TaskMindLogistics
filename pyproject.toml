@@ -14,6 +14,9 @@ ignore = [
     "B904",   # raise ... from: usamos `from None` de propósito em validações
 ]
 
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Body", "fastapi.Header"]  # forma padrão de declarar parâmetros no FastAPI
+
 [tool.mypy]
 python_version = "3.10"
 files = ["app"]

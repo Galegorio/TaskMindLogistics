@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping, Optional
 
 from app.domain.exceptions import ConfigurationError, ValidationError
 from app.domain.validation import ensure_finite_number
@@ -115,7 +115,7 @@ class Settings:
         object.__setattr__(self, "taskmind_api_epoch", _parse_epoch("taskmind_api_epoch", self.taskmind_api_epoch))
 
     @classmethod
-    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Settings":
+    def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         """Lê as configurações do ambiente (ou de um mapeamento passado, útil em testes)."""
         env = os.environ if env is None else env
         return cls(

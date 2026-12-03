@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Iterable
+from collections.abc import Iterable
 
 from app.config import DEFAULT_URGENT_WINDOW
 from app.domain.models import Order, OrderStatus

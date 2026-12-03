@@ -52,7 +52,7 @@ def test_cycle_reports_actual_path():
     cycle = exc.value.cycle
     assert cycle[0] == cycle[-1] and set(cycle) == {"P1", "P2", "P3"} and len(cycle) == 4
     deps = {o.id: o.dependencies for o in orders}
-    assert all(b in deps[a] for a, b in zip(cycle, cycle[1:]))  # cada passo é uma dependência real
+    assert all(b in deps[a] for a, b in zip(cycle, cycle[1:], strict=False))  # cada passo é uma dependência real
     assert "->" in str(exc.value)
 
 

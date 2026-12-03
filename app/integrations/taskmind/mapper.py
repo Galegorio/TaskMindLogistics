@@ -9,8 +9,8 @@ Um pedido com dependência não entregue é enviado com ``blocked=true``.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import Iterable, Sequence
 
 from app.domain.models import Order, OrderStatus
 from app.integrations.taskmind.exceptions import TaskMindApiRequestError

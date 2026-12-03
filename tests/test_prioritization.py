@@ -3,12 +3,12 @@
 import random
 from functools import cmp_to_key
 
+import pytest
+
 from app.domain.exceptions import DuplicateOrderError
 from app.domain.models import OrderStatus
 from app.services.prioritization import explain_rank, is_urgent, rank_orders
 from tests.factories import make_order
-
-import pytest
 
 
 def ids(orders):
@@ -128,7 +128,7 @@ def test_matches_independent_oracle_on_random_data():
                     f"P{i:04d}", priority=rng.randint(1, 5), created_at=created, deadline=created + rng.randint(0, 150)
                 )
             )
-        expected = sorted(orders, key=cmp_to_key(lambda a, b: _cmp(a, b, now)))
+        expected = sorted(orders, key=cmp_to_key(lambda a, b, now=now: _cmp(a, b, now)))
         assert ids(rank_orders(orders, now)) == ids(expected)
 
 

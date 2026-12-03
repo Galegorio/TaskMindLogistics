@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Optional
+from typing import Any
 
 MAX_RANK_TASKS = 10_000
 """Máximo de tarefas por chamada ao ranking (o mesmo da API)."""
@@ -38,7 +38,7 @@ class RankTask:
     id: str
     priority: int
     created_at: str
-    due_at: Optional[str] = None
+    due_at: str | None = None
     status: str = "PENDING"
     blocked: bool = False
 
@@ -93,7 +93,7 @@ class RankResponse:
     ranked: tuple[str, ...]
 
     @classmethod
-    def from_json(cls, data: Any) -> "RankResponse":
+    def from_json(cls, data: Any) -> RankResponse:
         """Valida a forma do corpo recebido; ``ValueError`` se estiver fora do contrato."""
         if not isinstance(data, dict):
             raise ValueError("corpo deve ser um objeto JSON")

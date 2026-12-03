@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import Optional, Sequence
 
 from app.config import Settings
 from app.domain.exceptions import TaskMindError
@@ -41,7 +41,7 @@ def run(time: float, urgent_window: float, settings: Settings) -> None:
         print(f"  {u.order_id} sem atribuição: {u.reason}")
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     """Ponto de entrada. Devolve 0 em sucesso e 2 em erro de configuração/dados (mensagem em stderr, sem traceback)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--time", type=float, default=100, help="instante atual da simulação (minutos)")

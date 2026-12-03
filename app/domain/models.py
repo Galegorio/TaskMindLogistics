@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import difflib
 import math
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any
 
 from app.domain.exceptions import (
     InvalidTransitionError,
@@ -123,7 +124,7 @@ class Order:
     destination: str
     dependencies: tuple[str, ...] = ()
     status: OrderStatus = OrderStatus.PENDING
-    assigned_to: Optional[str] = None
+    assigned_to: str | None = None
 
     def __post_init__(self) -> None:
         if not _is_text(self.id):
@@ -167,7 +168,7 @@ class Order:
             )
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Order":
+    def from_dict(cls, data: Mapping[str, Any]) -> Order:
         """Constrói e valida um pedido a partir de um dicionário JSON (campos desconhecidos são rejeitados)."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"pedido deve ser um objeto JSON (recebido {type(data).__name__})")
@@ -201,7 +202,7 @@ class Order:
         return d
 
 
-def with_status(order: Order, new_status: OrderStatus | str, assigned_to: Optional[str] = _KEEP) -> Order:
+def with_status(order: Order, new_status: OrderStatus | str, assigned_to: str | None = _KEEP) -> Order:
     """Devolve uma NOVA ordem com o status trocado, validando a transição e as invariantes.
 
     ``assigned_to`` padrão: limpo para pending/blocked/cancelled; mantido nos demais. Ao atribuir
@@ -242,7 +243,7 @@ class Courier:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Courier":
+    def from_dict(cls, data: Mapping[str, Any]) -> Courier:
         """Constrói e valida um entregador a partir de um dicionário JSON (campos desconhecidos são rejeitados)."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"entregador deve ser um objeto JSON (recebido {type(data).__name__})")
@@ -296,7 +297,7 @@ class Graph:
         self._adj[b][a] = best
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "Graph":
+    def from_dict(cls, data: Mapping[str, Any]) -> Graph:
         """Constrói o grafo a partir de ``{"edges": [{"from","to","time"}], "nodes": [...] (opcional)}``."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"mapa deve ser um objeto JSON (recebido {type(data).__name__})")

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import Iterable, Mapping
 
 from app.domain.exceptions import CycleError, DuplicateOrderError, UnknownDependencyError
 from app.domain.models import Order, OrderStatus

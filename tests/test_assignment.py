@@ -171,6 +171,7 @@ def test_urgent_window_reaches_assign_orders():
 
 def test_invalid_clock_or_window_is_rejected_by_assign_orders():
     import pytest
+
     from app.domain.exceptions import ValidationError
 
     for bad in (None, float("nan"), "5"):
@@ -213,7 +214,7 @@ def test_known_limitation_greedy_can_miss_a_deadline_that_a_better_assignment_me
     chosen = {a.order_id: a.courier_id for a in plan.assignments}
     greedy_late = late_count(chosen, orders, couriers, g)
     best_late = min(
-        late_count(dict(zip(("P1", "P2"), combo)), orders, couriers, g)
+        late_count(dict(zip(("P1", "P2"), combo, strict=True)), orders, couriers, g)
         for combo in itertools.product(("D1", "D2"), repeat=2)
     )
     assert chosen == {"P1": "D1", "P2": "D1"}  # guloso: D1 leva P1 (30 < 36) e depois P2

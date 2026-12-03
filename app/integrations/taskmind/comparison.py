@@ -7,8 +7,8 @@ com o ranking local (fallback) e o erro é registrado.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Optional, Sequence
 
 from app.config import Settings
 from app.domain.models import Order
@@ -40,9 +40,9 @@ class RankComparison:
         return tuple(i for i in self.remote if i not in local)
 
     @property
-    def first_divergence(self) -> Optional[int]:
+    def first_divergence(self) -> int | None:
         """Posição (a partir de 0) da primeira diferença, ou ``None`` se iguais."""
-        for pos, (a, b) in enumerate(zip(self.local, self.remote)):
+        for pos, (a, b) in enumerate(zip(self.local, self.remote, strict=False)):
             if a != b:
                 return pos
         if len(self.local) != len(self.remote):
@@ -63,8 +63,8 @@ def compare(local_ids: Sequence[str], remote_ids: Sequence[str]) -> RankComparis
 
 
 def experimental_rank(
-    orders: Sequence[Order], current_time: float, settings: Settings, client: Optional[TaskMindClient] = None
-) -> tuple[list[Order], Optional[RankComparison]]:
+    orders: Sequence[Order], current_time: float, settings: Settings, client: TaskMindClient | None = None
+) -> tuple[list[Order], RankComparison | None]:
     """Devolve ``(ranking_local, comparação)``; a comparação é ``None`` se a integração está desligada ou falhou."""
     local = rank_orders(orders, current_time, settings.urgent_window_minutes)
     if not settings.taskmind_api_enabled:

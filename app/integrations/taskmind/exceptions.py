@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from typing import Optional
-
 from app.domain.exceptions import TaskMindError
 
 
@@ -25,7 +23,7 @@ class TaskMindApiRequestError(TaskMindApiError):
 class TaskMindApiResponseError(TaskMindApiError):
     """A API respondeu, mas com erro do cliente (4xx) ou com um corpo fora do contrato."""
 
-    def __init__(self, message: str, status: Optional[int] = None, body: Optional[str] = None):
+    def __init__(self, message: str, status: int | None = None, body: str | None = None):
         self.status = status
         self.body = body
         super().__init__(message)
