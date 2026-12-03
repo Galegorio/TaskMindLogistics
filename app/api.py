@@ -8,17 +8,29 @@ Contratos importantes:
 * ``POST /plan``   -> DRY-RUN: calcula a distribuição, NÃO grava nada (``"dry_run": true``).
 * ``POST /plan/commit`` -> calcula e confirma via ``process_order`` (idempotente, exige ``Idempotency-Key``).
 """
+
 from __future__ import annotations
 
 from dataclasses import asdict
 from typing import Any, Optional
 
 from app.config import Settings
-from app.domain.exceptions import (AlreadyAssignedError, CapacityExceededError, ConcurrentModificationError,
-                                   CourierUnavailableError, DatabaseUnavailableError, DuplicateOrderError,
-                                   IdempotencyConflictError, InvalidTransitionError, OrderBlockedError,
-                                   TaskMindError, UnknownCourierError, UnknownLocationError, UnknownOrderError,
-                                   ValidationError)
+from app.domain.exceptions import (
+    AlreadyAssignedError,
+    CapacityExceededError,
+    ConcurrentModificationError,
+    CourierUnavailableError,
+    DatabaseUnavailableError,
+    DuplicateOrderError,
+    IdempotencyConflictError,
+    InvalidTransitionError,
+    OrderBlockedError,
+    TaskMindError,
+    UnknownCourierError,
+    UnknownLocationError,
+    UnknownOrderError,
+    ValidationError,
+)
 from app.domain.models import Courier, Order, OrderStatus
 from app.domain.validation import ensure_finite_number
 from app.logging_config import configure_logging
@@ -32,19 +44,30 @@ from app.services.simulation import SimulationRequest, simulate
 
 #: Mapeamento exceção -> HTTP. A primeira correspondência vence (subclasses antes das bases).
 _HTTP_STATUS: list[tuple[type[Exception], int]] = [
-    (UnknownOrderError, 404), (UnknownCourierError, 404), (UnknownLocationError, 404),
-    (DuplicateOrderError, 409), (AlreadyAssignedError, 409), (ConcurrentModificationError, 409),
-    (InvalidTransitionError, 409), (IdempotencyConflictError, 409), (CapacityExceededError, 409),
-    (OrderBlockedError, 409), (CourierUnavailableError, 409), (DatabaseUnavailableError, 503),
-    (ValidationError, 422), (TaskMindError, 400),
+    (UnknownOrderError, 404),
+    (UnknownCourierError, 404),
+    (UnknownLocationError, 404),
+    (DuplicateOrderError, 409),
+    (AlreadyAssignedError, 409),
+    (ConcurrentModificationError, 409),
+    (InvalidTransitionError, 409),
+    (IdempotencyConflictError, 409),
+    (CapacityExceededError, 409),
+    (OrderBlockedError, 409),
+    (CourierUnavailableError, 409),
+    (DatabaseUnavailableError, 503),
+    (ValidationError, 422),
+    (TaskMindError, 400),
 ]
 
 
 def _plan_body(plan: AssignmentPlan) -> dict[str, Any]:
-    return {"assignments": [asdict(a) for a in plan.assignments],
-            "unassigned": [asdict(u) for u in plan.unassigned],
-            "blocked": {k: list(v) for k, v in plan.blocked.items()},
-            "at_risk": [a.order_id for a in plan.at_risk]}
+    return {
+        "assignments": [asdict(a) for a in plan.assignments],
+        "unassigned": [asdict(u) for u in plan.unassigned],
+        "blocked": {k: list(v) for k, v in plan.blocked.items()},
+        "at_risk": [a.order_id for a in plan.at_risk],
+    }
 
 
 def create_app(settings: Optional[Settings] = None) -> Any:
@@ -148,7 +171,11 @@ def create_app(settings: Optional[Settings] = None) -> Any:
         """Corpo: ``{"events": [...], "start_time": 0}``. A estrutura inteira é validada antes de simular."""
         req = SimulationRequest.from_dict(body)
         result = simulate(repo.list_orders(), repo.list_couriers(), graph(), req.events, req.start_time, window)
-        return {"history": result.history, "at_risk": result.at_risk, "fingerprint": result.fingerprint(),
-                "orders": {k: v.to_dict() for k, v in result.orders.items()}}
+        return {
+            "history": result.history,
+            "at_risk": result.at_risk,
+            "fingerprint": result.fingerprint(),
+            "orders": {k: v.to_dict() for k, v in result.orders.items()},
+        }
 
     return app

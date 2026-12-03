@@ -3,6 +3,7 @@
 O ranking **devolvido é sempre o local**. A API só é consultada para comparação; se falhar, o Logistics segue
 com o ranking local (fallback) e o erro é registrado.
 """
+
 from __future__ import annotations
 
 import logging
@@ -51,16 +52,19 @@ class RankComparison:
     def describe(self) -> str:
         if self.equal:
             return f"rankings idênticos ({len(self.local)} pedidos)"
-        return (f"rankings divergem na posição {self.first_divergence}: local={list(self.local)} "
-                f"api={list(self.remote)} só_local={list(self.only_local)} só_api={list(self.only_remote)}")
+        return (
+            f"rankings divergem na posição {self.first_divergence}: local={list(self.local)} "
+            f"api={list(self.remote)} só_local={list(self.only_local)} só_api={list(self.only_remote)}"
+        )
 
 
 def compare(local_ids: Sequence[str], remote_ids: Sequence[str]) -> RankComparison:
     return RankComparison(tuple(local_ids), tuple(remote_ids))
 
 
-def experimental_rank(orders: Sequence[Order], current_time: float, settings: Settings,
-                      client: Optional[TaskMindClient] = None) -> tuple[list[Order], Optional[RankComparison]]:
+def experimental_rank(
+    orders: Sequence[Order], current_time: float, settings: Settings, client: Optional[TaskMindClient] = None
+) -> tuple[list[Order], Optional[RankComparison]]:
     """Devolve ``(ranking_local, comparação)``; a comparação é ``None`` se a integração está desligada ou falhou."""
     local = rank_orders(orders, current_time, settings.urgent_window_minutes)
     if not settings.taskmind_api_enabled:

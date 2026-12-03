@@ -1,4 +1,5 @@
 """Testes da API REST. Pulados automaticamente se FastAPI/httpx não estiverem instalados."""
+
 from pathlib import Path
 
 import pytest
@@ -16,7 +17,9 @@ ORDER = {"id": "P1", "title": "t", "priority": 3, "created_at": 0, "deadline": 5
 
 
 def client(tmp_path, window=30):
-    s = Settings(db_path=tmp_path / "api.db", data_dir=DATA, log_level="WARNING", log_json=False, urgent_window_minutes=window)
+    s = Settings(
+        db_path=tmp_path / "api.db", data_dir=DATA, log_level="WARNING", log_json=False, urgent_window_minutes=window
+    )
     c = TestClient(create_app(s))
     assert c.post("/orders", json=ORDER).status_code == 201
     assert c.post("/couriers", json={"id": "D1", "location": "A", "capacity": 10}).status_code == 201
@@ -40,10 +43,12 @@ def test_assign_is_idempotent_and_conflicts_are_409(tmp_path):
     assert first["replayed"] is False and again["replayed"] is True
     assert c.post("/orders/P1/assign", json={"courier_id": "D2"}, headers={"Idempotency-Key": "k2"}).status_code == 409
     assert c.post("/orders/P1/assign", json={"courier_id": "D2"}, headers=h).status_code == 409  # conflito de chave
-    assert c.post("/orders/P1/assign", json={"courier_id": "D1"}).status_code == 422             # sem chave
+    assert c.post("/orders/P1/assign", json={"courier_id": "D1"}).status_code == 422  # sem chave
     # reutilizar a chave k1 (já ligada a P1/D1) em outro pedido é conflito de idempotência, não "não encontrado"
     assert c.post("/orders/NOPE/assign", json={"courier_id": "D1"}, headers=h).status_code == 409
-    assert c.post("/orders/NOPE/assign", json={"courier_id": "D1"}, headers={"Idempotency-Key": "k3"}).status_code == 404
+    assert (
+        c.post("/orders/NOPE/assign", json={"courier_id": "D1"}, headers={"Idempotency-Key": "k3"}).status_code == 404
+    )
 
 
 def test_route_and_rank(tmp_path):
@@ -60,8 +65,8 @@ def test_health_is_liveness_and_ready_checks_the_database(tmp_path):
     c = client(tmp_path)
     assert c.get("/health").json() == {"status": "ok"}
     assert c.get("/ready").json() == {"status": "ready"}
-    c.app.state.repo._path = str(tmp_path)           # um diretório não abre como banco
-    assert c.get("/health").status_code == 200       # liveness não toca no banco
+    c.app.state.repo._path = str(tmp_path)  # um diretório não abre como banco
+    assert c.get("/health").status_code == 200  # liveness não toca no banco
     r = c.get("/ready")
     assert r.status_code == 503 and r.json()["error"] == "DatabaseUnavailableError"
 
@@ -93,16 +98,39 @@ def test_plan_commit_persists_and_is_idempotent(tmp_path):
     again = c.post("/plan/commit", json={"current_time": 0}, headers=h).json()
     assert [x["outcome"] for x in again["results"]] != ["assigned"] or again["plan"]["assignments"] == []
     assert len([e for e in c.get("/audit").json() if e["event"] == "ORDER_ASSIGNED"]) == 1
-    assert c.post("/plan/commit", json={"current_time": 0}).status_code == 422          # sem Idempotency-Key
-    assert c.post("/plan/commit", json={}, headers=h).status_code == 422                # sem current_time
+    assert c.post("/plan/commit", json={"current_time": 0}).status_code == 422  # sem Idempotency-Key
+    assert c.post("/plan/commit", json={}, headers=h).status_code == 422  # sem current_time
 
 
 def test_urgent_window_setting_reaches_the_rank_endpoint(tmp_path):
     def first_in_rank(window):
         c = client(tmp_path / f"w{window}", window)
-        c.post("/orders", json={"id": "A", "title": "x", "priority": 1, "created_at": 0, "deadline": 50, "weight": 1, "destination": "B"})
-        c.post("/orders", json={"id": "B", "title": "x", "priority": 5, "created_at": 0, "deadline": 200, "weight": 1, "destination": "B"})
+        c.post(
+            "/orders",
+            json={
+                "id": "A",
+                "title": "x",
+                "priority": 1,
+                "created_at": 0,
+                "deadline": 50,
+                "weight": 1,
+                "destination": "B",
+            },
+        )
+        c.post(
+            "/orders",
+            json={
+                "id": "B",
+                "title": "x",
+                "priority": 5,
+                "created_at": 0,
+                "deadline": 200,
+                "weight": 1,
+                "destination": "B",
+            },
+        )
         return c.get("/rank", params={"current_time": 0}).json()[0]["order"]["id"]
+
     (tmp_path / "w30").mkdir()
     (tmp_path / "w60").mkdir()
     assert first_in_rank(30) == "B" and first_in_rank(60) == "A"

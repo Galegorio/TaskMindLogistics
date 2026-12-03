@@ -1,4 +1,5 @@
 """Falhas de comunicação com a TaskMindAPI."""
+
 from __future__ import annotations
 
 from typing import Optional

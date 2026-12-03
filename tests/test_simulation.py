@@ -1,4 +1,5 @@
 """Missão 6 (e cenários de regressão do replanejamento)."""
+
 import random
 
 import pytest
@@ -52,8 +53,12 @@ def test_initial_plan_and_dispatch():
 
 def test_courier_unavailable_releases_queued_orders_and_replans():
     orders, couriers = chain_setup()
-    res = simulate(orders, couriers, classic_graph(), [ev("E1", 1, "COURIER_AVAILABLE", courier_id="D2"),
-                                                       ev("E2", 2, "COURIER_UNAVAILABLE", courier_id="D1")])
+    res = simulate(
+        orders,
+        couriers,
+        classic_graph(),
+        [ev("E1", 1, "COURIER_AVAILABLE", courier_id="D2"), ev("E2", 2, "COURIER_UNAVAILABLE", courier_id="D1")],
+    )
     assert res.history[-1]["released"] == ["P2"]
     assert res.orders["P2"].assigned_to == "D2" and res.orders["P2"].status is S.IN_TRANSIT
     assert res.orders["P1"].assigned_to == "D1" and res.orders["P1"].status is S.IN_TRANSIT  # já saiu: continua
@@ -63,12 +68,29 @@ def test_courier_unavailable_releases_queued_orders_and_replans():
 
 def test_cancelled_order_is_never_assigned_later():
     orders = [make_order("P1", destination="B")]
-    res = simulate(orders, [make_courier("D1", active=False)], classic_graph(), [
-        ev("E1", 1, "ORDER_CANCELLED", order_id="P1"),
-        ev("E2", 2, "COURIER_AVAILABLE", courier_id="D1"),
-        ev("E3", 3, "ORDER_CREATED", order={"id": "P2", "title": "x", "priority": 1, "created_at": 3, "deadline": 99,
-                                           "weight": 1, "destination": "C"}),
-    ])
+    res = simulate(
+        orders,
+        [make_courier("D1", active=False)],
+        classic_graph(),
+        [
+            ev("E1", 1, "ORDER_CANCELLED", order_id="P1"),
+            ev("E2", 2, "COURIER_AVAILABLE", courier_id="D1"),
+            ev(
+                "E3",
+                3,
+                "ORDER_CREATED",
+                order={
+                    "id": "P2",
+                    "title": "x",
+                    "priority": 1,
+                    "created_at": 3,
+                    "deadline": 99,
+                    "weight": 1,
+                    "destination": "C",
+                },
+            ),
+        ],
+    )
     assert res.orders["P1"].status is S.CANCELLED and res.orders["P1"].assigned_to is None
     assert res.orders["P2"].assigned_to == "D1"
     assert all(a["order_id"] != "P1" for h in res.history for a in h["assigned"])
@@ -98,8 +120,12 @@ def test_busy_courier_does_not_take_new_orders_until_it_is_free():
     orders = [make_order("P1", destination="B")]
     mid = simulate(orders, [make_courier("D1")], classic_graph(), [ev("E1", 1, "ORDER_CREATED", order=new)])
     assert mid.orders["P9"].status is S.PENDING and "P9" in mid.unassigned  # D1 está em trânsito com P1
-    res = simulate(orders, [make_courier("D1")], classic_graph(),
-                   [ev("E1", 1, "ORDER_CREATED", order=new), ev("E2", 5, "ORDER_DELIVERED", order_id="P1")])
+    res = simulate(
+        orders,
+        [make_courier("D1")],
+        classic_graph(),
+        [ev("E1", 1, "ORDER_CREATED", order=new), ev("E2", 5, "ORDER_DELIVERED", order_id="P1")],
+    )
     assert res.orders["P9"].assigned_to == "D1" and res.plan["P9"].travel_time == 7  # saindo de B, não de A
     check_invariants(res)
 
@@ -122,34 +148,63 @@ def test_same_event_twice_does_not_duplicate_effects():
     orders, couriers = chain_setup()
     new = {"id": "P9", "title": "x", "priority": 1, "created_at": 0, "deadline": 99, "weight": 1, "destination": "D"}
     once = simulate(orders, couriers, classic_graph(), [ev("E1", 1, "ORDER_CREATED", order=new)])
-    twice = simulate(orders, couriers, classic_graph(), [ev("E1", 1, "ORDER_CREATED", order=new),
-                                                         ev("E1", 1, "ORDER_CREATED", order=new)])
+    twice = simulate(
+        orders,
+        couriers,
+        classic_graph(),
+        [ev("E1", 1, "ORDER_CREATED", order=new), ev("E1", 1, "ORDER_CREATED", order=new)],
+    )
     assert twice.history[-1]["outcome"] == "duplicate_ignored"
     assert twice.orders == once.orders and twice.plan == once.plan
     # entrega duplicada também não reaplica efeitos
     d1 = [ev("E1", 5, "ORDER_DELIVERED", order_id="P1")]
-    assert simulate(orders, couriers, classic_graph(), d1 + d1).couriers == simulate(orders, couriers, classic_graph(), d1).couriers
+    assert (
+        simulate(orders, couriers, classic_graph(), d1 + d1).couriers
+        == simulate(orders, couriers, classic_graph(), d1).couriers
+    )
 
 
 def test_same_order_with_different_event_id_is_rejected_not_duplicated():
     orders, couriers = chain_setup()
     new = {"id": "P9", "title": "x", "priority": 1, "created_at": 0, "deadline": 99, "weight": 1, "destination": "D"}
-    res = simulate(orders, couriers, classic_graph(), [ev("E1", 1, "ORDER_CREATED", order=new),
-                                                       ev("E2", 2, "ORDER_CREATED", order=new)])
+    res = simulate(
+        orders,
+        couriers,
+        classic_graph(),
+        [ev("E1", 1, "ORDER_CREATED", order=new), ev("E2", 2, "ORDER_CREATED", order=new)],
+    )
     assert res.history[-1]["outcome"] == "rejected" and "duplicado" in res.history[-1]["detail"]
 
 
 def test_invalid_events_are_rejected_with_reason_and_do_not_break_the_run():
     orders, couriers = chain_setup()
-    res = simulate(orders, couriers, classic_graph(), [
-        ev("E1", 1, "ORDER_CANCELLED", order_id="NOPE"),            # inexistente
-        ev("E2", 2, "ORDER_CANCELLED", order_id="P1"),               # já em trânsito
-        ev("E3", 3, "ORDER_DELIVERED", order_id="P2"),               # ainda não saiu
-        ev("E4", 4, "COURIER_UNAVAILABLE", courier_id="D2"),         # já inativo
-        ev("E5", 5, "COURIER_AVAILABLE", courier_id="GHOST"),        # inexistente
-        ev("E6", 6, "ORDER_CREATED", order={"id": "P8", "title": "x", "priority": 1, "created_at": 0, "deadline": 9,
-                                           "weight": 1, "destination": "B", "dependencies": ["???"]}),
-    ])
+    res = simulate(
+        orders,
+        couriers,
+        classic_graph(),
+        [
+            ev("E1", 1, "ORDER_CANCELLED", order_id="NOPE"),  # inexistente
+            ev("E2", 2, "ORDER_CANCELLED", order_id="P1"),  # já em trânsito
+            ev("E3", 3, "ORDER_DELIVERED", order_id="P2"),  # ainda não saiu
+            ev("E4", 4, "COURIER_UNAVAILABLE", courier_id="D2"),  # já inativo
+            ev("E5", 5, "COURIER_AVAILABLE", courier_id="GHOST"),  # inexistente
+            ev(
+                "E6",
+                6,
+                "ORDER_CREATED",
+                order={
+                    "id": "P8",
+                    "title": "x",
+                    "priority": 1,
+                    "created_at": 0,
+                    "deadline": 9,
+                    "weight": 1,
+                    "destination": "B",
+                    "dependencies": ["???"],
+                },
+            ),
+        ],
+    )
     outcomes = [h["outcome"] for h in res.history[1:]]
     assert outcomes == ["rejected"] * 6
     assert "in_transit" in res.history[2]["detail"] and "GHOST" in res.history[5]["detail"]
@@ -159,9 +214,13 @@ def test_invalid_events_are_rejected_with_reason_and_do_not_break_the_run():
 
 def test_malformed_events_fail_fast():
     orders, couriers = chain_setup()
-    for bad in ({"id": "E", "time": 1, "type": "EXPLODE"}, {"time": 1, "type": "ORDER_CANCELLED", "order_id": "P1"},
-                {"id": "E", "time": "x", "type": "ORDER_CANCELLED", "order_id": "P1"},
-                {"id": "E", "time": 1, "type": "ORDER_CANCELLED"}, {"id": "E", "time": 1, "type": "ORDER_CREATED"}):
+    for bad in (
+        {"id": "E", "time": 1, "type": "EXPLODE"},
+        {"time": 1, "type": "ORDER_CANCELLED", "order_id": "P1"},
+        {"id": "E", "time": "x", "type": "ORDER_CANCELLED", "order_id": "P1"},
+        {"id": "E", "time": 1, "type": "ORDER_CANCELLED"},
+        {"id": "E", "time": 1, "type": "ORDER_CREATED"},
+    ):
         with pytest.raises(ValidationError):
             simulate(orders, couriers, classic_graph(), [bad])
 
@@ -196,18 +255,41 @@ def test_at_risk_is_exposed():
 def test_randomized_event_streams_keep_invariants_and_are_deterministic():
     for seed in range(25):
         rng = random.Random(seed)
-        orders = [make_order(f"P{i}", priority=rng.randint(1, 5), destination=rng.choice("BCD"), weight=rng.randint(1, 20),
-                             deadline=rng.randint(10, 80), dependencies=(f"P{i-1}",) if i and rng.random() < .3 else ())
-                  for i in range(8)]
+        orders = [
+            make_order(
+                f"P{i}",
+                priority=rng.randint(1, 5),
+                destination=rng.choice("BCD"),
+                weight=rng.randint(1, 20),
+                deadline=rng.randint(10, 80),
+                dependencies=(f"P{i - 1}",) if i and rng.random() < 0.3 else (),
+            )
+            for i in range(8)
+        ]
         couriers = [make_courier(f"D{i}", location=rng.choice("ABC"), capacity=rng.randint(15, 40)) for i in range(3)]
         events = []
         for k in range(40):
             t = rng.randint(0, 60)
-            kind = rng.choice(["ORDER_CANCELLED", "ORDER_DELIVERED", "COURIER_UNAVAILABLE", "COURIER_AVAILABLE", "ORDER_CREATED"])
+            kind = rng.choice(
+                ["ORDER_CANCELLED", "ORDER_DELIVERED", "COURIER_UNAVAILABLE", "COURIER_AVAILABLE", "ORDER_CREATED"]
+            )
             if kind == "ORDER_CREATED":
-                events.append(ev(f"E{k}", t, kind, order={"id": f"N{k}", "title": "n", "priority": rng.randint(1, 5),
-                                                          "created_at": t, "deadline": t + rng.randint(5, 60),
-                                                          "weight": rng.randint(1, 20), "destination": rng.choice("BCD")}))
+                events.append(
+                    ev(
+                        f"E{k}",
+                        t,
+                        kind,
+                        order={
+                            "id": f"N{k}",
+                            "title": "n",
+                            "priority": rng.randint(1, 5),
+                            "created_at": t,
+                            "deadline": t + rng.randint(5, 60),
+                            "weight": rng.randint(1, 20),
+                            "destination": rng.choice("BCD"),
+                        },
+                    )
+                )
             elif kind.startswith("ORDER"):
                 events.append(ev(f"E{k}", t, kind, order_id=f"P{rng.randint(0, 9)}"))
             else:
@@ -237,27 +319,38 @@ def test_start_time_and_window_are_validated(bad):
 
 def test_urgent_window_is_used_in_every_replanning():
     """D1 só consegue levar um dos dois pedidos (capacidade); a janela decide qual, no plano inicial."""
-    orders = [make_order("LOW", priority=1, weight=8, deadline=50, destination="B"),
-              make_order("HIGH", priority=5, weight=8, deadline=200, destination="B")]
+    orders = [
+        make_order("LOW", priority=1, weight=8, deadline=50, destination="B"),
+        make_order("HIGH", priority=5, weight=8, deadline=200, destination="B"),
+    ]
     couriers = [make_courier("D1", capacity=10)]
-    narrow = simulate(orders, couriers, classic_graph(), [])                     # padrão 30
+    narrow = simulate(orders, couriers, classic_graph(), [])  # padrão 30
     wide = simulate(orders, couriers, classic_graph(), [], urgent_window=60)
     assert narrow.orders["HIGH"].assigned_to == "D1" and narrow.orders["LOW"].status is S.PENDING
     assert wide.orders["LOW"].assigned_to == "D1" and wide.orders["HIGH"].status is S.PENDING
     # e também no replanejamento disparado por um evento
-    late = simulate(orders, couriers, classic_graph(), [ev("E1", 0, "ORDER_DELIVERED", order_id="NOPE")], urgent_window=60)
+    late = simulate(
+        orders, couriers, classic_graph(), [ev("E1", 0, "ORDER_DELIVERED", order_id="NOPE")], urgent_window=60
+    )
     assert late.orders["LOW"].assigned_to == "D1"
 
 
 def test_simulation_request_validates_the_whole_body_before_running():
     from app.services.simulation import SimulationRequest
+
     ok = SimulationRequest.from_dict({"events": [ev("E1", 1, "ORDER_CANCELLED", order_id="P1")], "start_time": 5})
     assert ok.start_time == 5 and len(ok.events) == 1 and ok.events[0].order_id == "P1"
     assert SimulationRequest.from_dict({}).events == () and SimulationRequest.from_dict({}).start_time == 0
-    for bad, match in (("texto", "objeto"), ({"events": "x"}, "lista"), ({"events": {}}, "lista"),
-                       ({"event": []}, "desconhecido"), ({"start_time": float("nan")}, "start_time"),
-                       ({"start_time": "0"}, "start_time"), ({"events": [1]}, r"evento #0"),
-                       ({"events": [ev("E1", 1, "ORDER_CANCELLED", order_id="P1"), {"id": "E2"}]}, r"evento #1")):
+    for bad, match in (
+        ("texto", "objeto"),
+        ({"events": "x"}, "lista"),
+        ({"events": {}}, "lista"),
+        ({"event": []}, "desconhecido"),
+        ({"start_time": float("nan")}, "start_time"),
+        ({"start_time": "0"}, "start_time"),
+        ({"events": [1]}, r"evento #0"),
+        ({"events": [ev("E1", 1, "ORDER_CANCELLED", order_id="P1"), {"id": "E2"}]}, r"evento #1"),
+    ):
         with pytest.raises(ValidationError, match=match):
             SimulationRequest.from_dict(bad)
 
@@ -266,16 +359,17 @@ def test_incremental_order_creation_check_matches_the_full_validation():
     """A validação incremental de ORDER_CREATED deve aceitar/rejeitar exatamente o que validate_dependencies faria."""
     from app.domain.exceptions import CycleError, DuplicateOrderError, UnknownDependencyError
     from app.services.dependencies import validate_dependencies
+
     for seed in range(40):
         rng = random.Random(seed)
         base = [make_order("P0"), make_order("P1", dependencies=("P0",))]
         current, known, events, expected = list(base), ["P0", "P1"], [], []
         for k in range(25):
-            new_id = rng.choice([f"N{k}", rng.choice(known)])               # às vezes repete um ID existente
+            new_id = rng.choice([f"N{k}", rng.choice(known)])  # às vezes repete um ID existente
             deps = tuple(d for d in rng.sample(known + ["GHOST"], rng.randint(0, 3)) if d != new_id)
             order = make_order(new_id, dependencies=deps)
             try:
-                validate_dependencies([*current, order])                     # referência: validação completa
+                validate_dependencies([*current, order])  # referência: validação completa
                 ok = True
                 current.append(order)
                 known.append(new_id)

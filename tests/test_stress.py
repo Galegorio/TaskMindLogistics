@@ -1,4 +1,5 @@
 """Cenários de estresse (corretude em escala; sem metas arbitrárias de velocidade)."""
+
 import random
 import time
 
@@ -14,9 +15,15 @@ def make_orders(n, seed=1):
     out = []
     for i in range(n):
         created = rng.randint(0, 500)
-        out.append(make_order(f"P{i:06d}", priority=rng.randint(1, 5), created_at=created,
-                              deadline=created + rng.randint(0, 600),
-                              status=rng.choice([OrderStatus.PENDING] * 8 + [OrderStatus.CANCELLED, OrderStatus.DELIVERED])))
+        out.append(
+            make_order(
+                f"P{i:06d}",
+                priority=rng.randint(1, 5),
+                created_at=created,
+                deadline=created + rng.randint(0, 600),
+                status=rng.choice([OrderStatus.PENDING] * 8 + [OrderStatus.CANCELLED, OrderStatus.DELIVERED]),
+            )
+        )
     return out
 
 
@@ -46,7 +53,11 @@ def test_ranking_scales_like_n_log_n_not_quadratic():
 def test_dependency_validation_scales_linearly_on_wide_dag():
     def build(n):
         rng = random.Random(5)
-        return [make_order(f"P{i}", dependencies=tuple(f"P{rng.randrange(i)}" for _ in range(3)) if i else ()) for i in range(n)]
+        return [
+            make_order(f"P{i}", dependencies=tuple(f"P{rng.randrange(i)}" for _ in range(3)) if i else ())
+            for i in range(n)
+        ]
+
     small, large = build(5_000), build(20_000)
     ratio = best_of(lambda: validate_dependencies(large)) / best_of(lambda: validate_dependencies(small))
     assert ratio < 9

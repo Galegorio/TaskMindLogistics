@@ -1,4 +1,5 @@
 """Missão 4."""
+
 from app.domain.models import OrderStatus
 from app.services.assignment import apply_plan, assign_orders
 from tests.factories import classic_graph, make_courier, make_graph, make_order
@@ -28,8 +29,10 @@ def test_tie_broken_by_courier_id_regardless_of_input_order():
 def test_prefers_on_time_courier_over_closer_but_late_one():
     """Minimizar atrasos vem ANTES de minimizar a viagem."""
     g = make_graph(("A", "X", 40), ("B", "X", 50), ("X", "Y", 10), ("B", "Y", 45))
-    orders = [make_order("P1", priority=5, destination="X", deadline=1000),
-              make_order("P2", priority=4, destination="Y", deadline=47)]
+    orders = [
+        make_order("P1", priority=5, destination="X", deadline=1000),
+        make_order("P2", priority=4, destination="Y", deadline=47),
+    ]
     plan = assign_orders(orders, [make_courier("D1", location="A"), make_courier("D2", location="B")], g, 0)
     got = by_order(plan)
     assert got["P1"].courier_id == "D1"
@@ -46,7 +49,9 @@ def test_capacity_is_cumulative_per_courier():
 
 def test_capacity_boundary_is_inclusive():
     """Peso exatamente igual à capacidade restante cabe (10 == 10; 6 + 4 == 10)."""
-    assert "P1" in by_order(assign_orders([make_order("P1", weight=10)], [make_courier("D1", capacity=10)], classic_graph(), 0))
+    assert "P1" in by_order(
+        assign_orders([make_order("P1", weight=10)], [make_courier("D1", capacity=10)], classic_graph(), 0)
+    )
     orders = [make_order("P1", weight=6, priority=5), make_order("P2", weight=4, priority=4)]
     plan = assign_orders(orders, [make_courier("D1", capacity=10)], classic_graph(), 0)
     assert set(by_order(plan)) == {"P1", "P2"}
@@ -102,8 +107,11 @@ def test_blocked_orders_are_not_assigned_but_reported():
 
 
 def test_terminal_and_committed_orders_are_skipped():
-    orders = [make_order("D", status=OrderStatus.DELIVERED), make_order("C", status=OrderStatus.CANCELLED),
-              make_order("A", status=OrderStatus.ASSIGNED, assigned_to="D1")]
+    orders = [
+        make_order("D", status=OrderStatus.DELIVERED),
+        make_order("C", status=OrderStatus.CANCELLED),
+        make_order("A", status=OrderStatus.ASSIGNED, assigned_to="D1"),
+    ]
     plan = assign_orders(orders, [make_courier("D1")], classic_graph(), 0)
     assert plan.assignments == () and plan.unassigned == ()
 
@@ -152,7 +160,10 @@ def test_deterministic():
 # ----------------------------------------------------------------------------------- janela, cache e limitação gulosa
 def test_urgent_window_reaches_assign_orders():
     """Com capacidade para um só pedido, a janela decide qual deles é atendido."""
-    orders = [make_order("LOW", priority=1, weight=8, deadline=50), make_order("HIGH", priority=5, weight=8, deadline=200)]
+    orders = [
+        make_order("LOW", priority=1, weight=8, deadline=50),
+        make_order("HIGH", priority=5, weight=8, deadline=200),
+    ]
     couriers = [make_courier("D1", capacity=10)]
     assert list(by_order(assign_orders(orders, couriers, classic_graph(), 0, urgent_window=30))) == ["HIGH"]
     assert list(by_order(assign_orders(orders, couriers, classic_graph(), 0, urgent_window=60))) == ["LOW"]
@@ -161,6 +172,7 @@ def test_urgent_window_reaches_assign_orders():
 def test_invalid_clock_or_window_is_rejected_by_assign_orders():
     import pytest
     from app.domain.exceptions import ValidationError
+
     for bad in (None, float("nan"), "5"):
         with pytest.raises(ValidationError, match="current_time"):
             assign_orders([make_order("P1")], [make_courier("D1")], classic_graph(), bad)
@@ -172,6 +184,7 @@ def late_count(assignment, orders_by_id, couriers, graph, now=0):
     """Atrasos de uma atribuição {pedido: entregador}, com entrega em sequência na ordem do ranking."""
     from app.services.prioritization import rank_orders
     from app.services.routing import shortest_path
+
     state = {c.id: (c.location, now) for c in couriers}
     late = 0
     for order in rank_orders(orders_by_id.values(), now):
@@ -189,6 +202,7 @@ def test_known_limitation_greedy_can_miss_a_deadline_that_a_better_assignment_me
     que então chega atrasado de qualquer jeito. O ótimo manda P1 para D2 e P2 para D1: nenhum atraso.
     """
     import itertools
+
     g = make_graph(("A", "X", 30), ("A", "Y", 30), ("X", "Y", 60), ("B", "X", 36))
     couriers = [make_courier("D1", location="A"), make_courier("D2", location="B")]
     p1 = make_order("P1", priority=5, destination="X", deadline=1000)
@@ -198,8 +212,10 @@ def test_known_limitation_greedy_can_miss_a_deadline_that_a_better_assignment_me
     plan = assign_orders(list(orders.values()), couriers, g, 0)
     chosen = {a.order_id: a.courier_id for a in plan.assignments}
     greedy_late = late_count(chosen, orders, couriers, g)
-    best_late = min(late_count(dict(zip(("P1", "P2"), combo)), orders, couriers, g)
-                    for combo in itertools.product(("D1", "D2"), repeat=2))
-    assert chosen == {"P1": "D1", "P2": "D1"}                             # guloso: D1 leva P1 (30 < 36) e depois P2
+    best_late = min(
+        late_count(dict(zip(("P1", "P2"), combo)), orders, couriers, g)
+        for combo in itertools.product(("D1", "D2"), repeat=2)
+    )
+    assert chosen == {"P1": "D1", "P2": "D1"}  # guloso: D1 leva P1 (30 < 36) e depois P2
     assert [a.order_id for a in plan.at_risk] == ["P2"] and greedy_late == 1
-    assert best_late == 0                                                  # existe solução sem atrasos
+    assert best_late == 0  # existe solução sem atrasos

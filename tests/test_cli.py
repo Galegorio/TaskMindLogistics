@@ -1,4 +1,5 @@
 """CLI: propagação da configuração até o ranking real e mensagens de erro sem traceback."""
+
 import contextlib
 import io
 import json
@@ -8,8 +9,24 @@ import re
 from app.cli import main
 
 ORDERS = [
-    {"id": "A", "title": "baixa prioridade, prazo em 50", "priority": 1, "created_at": 0, "deadline": 50, "weight": 1, "destination": "Y"},
-    {"id": "B", "title": "alta prioridade, prazo em 200", "priority": 5, "created_at": 0, "deadline": 200, "weight": 1, "destination": "Y"},
+    {
+        "id": "A",
+        "title": "baixa prioridade, prazo em 50",
+        "priority": 1,
+        "created_at": 0,
+        "deadline": 50,
+        "weight": 1,
+        "destination": "Y",
+    },
+    {
+        "id": "B",
+        "title": "alta prioridade, prazo em 200",
+        "priority": 5,
+        "created_at": 0,
+        "deadline": 200,
+        "weight": 1,
+        "destination": "Y",
+    },
 ]
 COURIERS = [{"id": "D1", "location": "X", "capacity": 100, "available_at": 0, "active": True}]
 MAP = {"edges": [{"from": "X", "to": "Y", "time": 1}]}
@@ -51,7 +68,7 @@ def test_default_window_keeps_priority_first_when_nobody_is_urgent(tmp_path):
 def test_environment_variable_reaches_the_real_ranking(tmp_path):
     env = {"TASKMIND_DATA_DIR": str(write_data(tmp_path)), "TASKMIND_URGENT_WINDOW": "60"}
     code, out, _ = run_cli(["--time", "0"], env)
-    assert code == 0 and first_in_queue(out) == "A"        # A (prazo em 50) agora é urgente e passa à frente
+    assert code == 0 and first_in_queue(out) == "A"  # A (prazo em 50) agora é urgente e passa à frente
     assert "janela de urgência 60 min" in out
 
 

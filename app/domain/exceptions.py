@@ -1,4 +1,5 @@
 """Exceções de domínio. Todas herdam de TaskMindError e carregam mensagens claras."""
+
 from __future__ import annotations
 
 from typing import Sequence

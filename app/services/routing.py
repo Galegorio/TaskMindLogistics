@@ -1,4 +1,5 @@
 """Missão 3 - Roteamento: Dijkstra com heapq."""
+
 from __future__ import annotations
 
 import heapq
@@ -136,12 +137,15 @@ class RouteCache:
             if name not in g:
                 raise UnknownLocationError(f"local {name!r} não existe no mapa")
         if origin not in self._trees and origin in self._first_destination:
-            self._trees[origin] = _single_source(g, origin)   # 2º destino diferente: vale o Dijkstra completo
+            self._trees[origin] = _single_source(g, origin)  # 2º destino diferente: vale o Dijkstra completo
             self.tree_runs += 1
         if origin in self._trees:
             dist, previous = self._trees[origin]
-            route = (Route(origin, destination, _rebuild(previous, origin, destination), dist[destination], True)
-                     if destination in dist else Route(origin, destination, (), None, False))
+            route = (
+                Route(origin, destination, _rebuild(previous, origin, destination), dist[destination], True)
+                if destination in dist
+                else Route(origin, destination, (), None, False)
+            )
         else:
             self._first_destination[origin] = destination
             route = shortest_path(g, origin, destination)

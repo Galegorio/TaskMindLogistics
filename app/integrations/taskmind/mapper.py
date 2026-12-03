@@ -5,6 +5,7 @@ O Logistics mede tempo em minutos; a API usa instantes. ``epoch`` é o instante 
 atribuídos, em trânsito, entregues e cancelados não entram na fila local e, por isso, também não vão à API.
 Um pedido com dependência não entregue é enviado com ``blocked=true``.
 """
+
 from __future__ import annotations
 
 import math
@@ -35,23 +36,32 @@ def to_instant(epoch: str, minutes: float) -> str:
         moment = parse_epoch(epoch) + timedelta(minutes=minutes)
     except OverflowError as exc:
         raise TaskMindApiRequestError(
-            f"{minutes} minutos a partir de {epoch} saem do intervalo de datas suportado") from exc
+            f"{minutes} minutos a partir de {epoch} saem do intervalo de datas suportado"
+        ) from exc
     fmt = "%Y-%m-%dT%H:%M:%S.%fZ" if moment.microsecond else "%Y-%m-%dT%H:%M:%SZ"
     return moment.strftime(fmt)
 
 
-def build_rank_request(orders: Iterable[Order], current_time: float, urgent_window: float,
-                       epoch: str, strategy: str = "CONTEXTUAL") -> RankRequest:
+def build_rank_request(
+    orders: Iterable[Order], current_time: float, urgent_window: float, epoch: str, strategy: str = "CONTEXTUAL"
+) -> RankRequest:
     olist = list(orders)
     by_id = index_orders(olist)
     tasks = tuple(
-        RankTask(id=o.id, priority=o.priority, created_at=to_instant(epoch, o.created_at),
-                 due_at=to_instant(epoch, o.deadline), status="PENDING",
-                 blocked=bool(unsatisfied_dependencies(o, by_id)))
-        for o in olist if o.status in _CANDIDATES
+        RankTask(
+            id=o.id,
+            priority=o.priority,
+            created_at=to_instant(epoch, o.created_at),
+            due_at=to_instant(epoch, o.deadline),
+            status="PENDING",
+            blocked=bool(unsatisfied_dependencies(o, by_id)),
+        )
+        for o in olist
+        if o.status in _CANDIDATES
     )
-    return RankRequest(strategy=strategy, now=to_instant(epoch, current_time),
-                       urgent_window_minutes=urgent_window, tasks=tasks)
+    return RankRequest(
+        strategy=strategy, now=to_instant(epoch, current_time), urgent_window_minutes=urgent_window, tasks=tasks
+    )
 
 
 def ranked_orders(ranked_ids: Sequence[str], orders: Iterable[Order]) -> list[Order]:

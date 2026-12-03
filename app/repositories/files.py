@@ -1,4 +1,5 @@
 """Carregamento e validação dos arquivos JSON de entrada (pedidos, entregadores, mapa)."""
+
 from __future__ import annotations
 
 import json

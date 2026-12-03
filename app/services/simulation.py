@@ -11,6 +11,7 @@ Modelo (simplificações documentadas no README):
 * Eventos inválidos (pedido inexistente, transição proibida...) são REGISTRADOS como ``rejected`` e não
   interrompem a simulação; eventos malformados (campos faltando) falham logo no início.
 """
+
 from __future__ import annotations
 
 import hashlib
@@ -20,8 +21,15 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Iterable, Mapping, Optional
 
-from app.domain.exceptions import (CourierUnavailableError, DuplicateOrderError, TaskMindError, UnknownCourierError,
-                                   UnknownDependencyError, UnknownOrderError, ValidationError)
+from app.domain.exceptions import (
+    CourierUnavailableError,
+    DuplicateOrderError,
+    TaskMindError,
+    UnknownCourierError,
+    UnknownDependencyError,
+    UnknownOrderError,
+    ValidationError,
+)
 from app.config import DEFAULT_URGENT_WINDOW
 from app.domain.models import Courier, Order, OrderStatus, with_status
 from app.domain.validation import ensure_finite_number
@@ -100,8 +108,14 @@ class SimulationResult:
 
 
 class _Simulator:
-    def __init__(self, orders: list[Order], couriers: list[Courier], graph: GraphLike, start_time: float,
-                 urgent_window: float = DEFAULT_URGENT_WINDOW):
+    def __init__(
+        self,
+        orders: list[Order],
+        couriers: list[Courier],
+        graph: GraphLike,
+        start_time: float,
+        urgent_window: float = DEFAULT_URGENT_WINDOW,
+    ):
         self.orders = {o.id: o for o in orders}
         self.couriers = {c.id: c for c in couriers}
         self.graph = coerce_graph(graph)
@@ -114,15 +128,31 @@ class _Simulator:
         self.urgent_window = urgent_window
 
     # ------------------------------------------------------------ utilidades
-    def _record(self, event_id: str, time: float, etype: str, outcome: str, detail: str,
-                released: Iterable[str] = (), assigned: Iterable[Assignment] = ()) -> None:
-        self.history.append({
-            "seq": len(self.history) + 1, "event_id": event_id, "time": time, "type": etype,
-            "outcome": outcome, "detail": detail, "released": list(released),
-            "assigned": [{"order_id": a.order_id, "courier_id": a.courier_id, "eta": a.eta, "late": a.late}
-                         for a in assigned],
-            "unassigned": sorted(self.unassigned),
-        })
+    def _record(
+        self,
+        event_id: str,
+        time: float,
+        etype: str,
+        outcome: str,
+        detail: str,
+        released: Iterable[str] = (),
+        assigned: Iterable[Assignment] = (),
+    ) -> None:
+        self.history.append(
+            {
+                "seq": len(self.history) + 1,
+                "event_id": event_id,
+                "time": time,
+                "type": etype,
+                "outcome": outcome,
+                "detail": detail,
+                "released": list(released),
+                "assigned": [
+                    {"order_id": a.order_id, "courier_id": a.courier_id, "eta": a.eta, "late": a.late} for a in assigned
+                ],
+                "unassigned": sorted(self.unassigned),
+            }
+        )
 
     def _check_new_order(self, new: Order) -> None:
         """Validação INCREMENTAL de ``ORDER_CREATED``: O(k) em vez de O(V+E).
@@ -157,8 +187,11 @@ class _Simulator:
 
     def replan(self, t: float) -> AssignmentPlan:
         """Reatribui pedidos pendentes a entregadores ativos e ociosos."""
-        busy = {o.assigned_to for o in self.orders.values()
-                if o.status in (OrderStatus.ASSIGNED, OrderStatus.IN_TRANSIT) and o.assigned_to}
+        busy = {
+            o.assigned_to
+            for o in self.orders.values()
+            if o.status in (OrderStatus.ASSIGNED, OrderStatus.IN_TRANSIT) and o.assigned_to
+        }
         idle = [c for c in self.couriers.values() if c.active and c.id not in busy]
         plan = assign_orders(list(self.orders.values()), idle, self.graph, t, self.cache, self.urgent_window)
         for a in plan.assignments:
@@ -171,8 +204,9 @@ class _Simulator:
     # ------------------------------------------------------------ eventos
     def handle(self, ev: Event) -> None:
         if ev.id in self.processed:
-            self._record(ev.id, ev.time, ev.type.value, "duplicate_ignored",
-                         "evento já processado; nenhum efeito aplicado")
+            self._record(
+                ev.id, ev.time, ev.type.value, "duplicate_ignored", "evento já processado; nenhum efeito aplicado"
+            )
             return
         self.processed.add(ev.id)
         self.time = max(self.time, ev.time)
@@ -233,13 +267,19 @@ class _Simulator:
         return f"entregador {c.id} disponível", []
 
     def result(self) -> SimulationResult:
-        return SimulationResult(dict(self.orders), dict(self.couriers), self.history, dict(self.plan),
-                                dict(self.unassigned))
+        return SimulationResult(
+            dict(self.orders), dict(self.couriers), self.history, dict(self.plan), dict(self.unassigned)
+        )
 
 
-def simulate(orders: Iterable[Order], couriers: Iterable[Courier], graph: GraphLike,
-             events: Iterable[Mapping[str, Any] | Event], start_time: float = 0,
-             urgent_window: float = DEFAULT_URGENT_WINDOW) -> SimulationResult:
+def simulate(
+    orders: Iterable[Order],
+    couriers: Iterable[Courier],
+    graph: GraphLike,
+    events: Iterable[Mapping[str, Any] | Event],
+    start_time: float = 0,
+    urgent_window: float = DEFAULT_URGENT_WINDOW,
+) -> SimulationResult:
     """Executa a simulação e devolve estado final + histórico.
 
     ``urgent_window`` é propagada a todos os replanejamentos. A configuração inicial é validada (ciclos/IDs inexistentes levantam erro). Mesmos dados + mesma ordem de
@@ -277,8 +317,10 @@ class SimulationRequest:
             raise ValidationError(f"requisição de simulação deve ser um objeto JSON (recebido {type(data).__name__})")
         desconhecidos = sorted(set(data) - {"events", "start_time"})
         if desconhecidos:
-            raise ValidationError(f"simulação: campo(s) desconhecido(s): {', '.join(map(repr, desconhecidos))}; "
-                                  "válidos: 'events', 'start_time'")
+            raise ValidationError(
+                f"simulação: campo(s) desconhecido(s): {', '.join(map(repr, desconhecidos))}; "
+                "válidos: 'events', 'start_time'"
+            )
         events = data.get("events", [])
         if not isinstance(events, list):
             raise ValidationError(f"simulação: 'events' deve ser uma lista (recebido {type(events).__name__})")

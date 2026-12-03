@@ -1,4 +1,5 @@
 """Validações numéricas compartilhadas (relógio da simulação, janela de urgência, horários de eventos)."""
+
 from __future__ import annotations
 
 import math

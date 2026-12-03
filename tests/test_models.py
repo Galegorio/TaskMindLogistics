@@ -1,13 +1,27 @@
 """Validação de entrada e mensagens de erro claras."""
+
 import json
 import random
 
 import pytest
 
-from app.domain.exceptions import (InvalidTransitionError, NegativeWeightError, SelfDependencyError,
-                                   UnknownLocationError, ValidationError)
-from app.domain.models import (ALLOWED_TRANSITIONS, COMMITTED_STATUSES, Courier, Graph, Order, OrderStatus,
-                               ensure_transition, with_status)
+from app.domain.exceptions import (
+    InvalidTransitionError,
+    NegativeWeightError,
+    SelfDependencyError,
+    UnknownLocationError,
+    ValidationError,
+)
+from app.domain.models import (
+    ALLOWED_TRANSITIONS,
+    COMMITTED_STATUSES,
+    Courier,
+    Graph,
+    Order,
+    OrderStatus,
+    ensure_transition,
+    with_status,
+)
 from app.repositories.files import load_couriers, load_graph, load_orders
 from tests.factories import make_order
 
@@ -78,9 +92,13 @@ def test_graph_rejects_bad_edges():
 
 def test_state_machine():
     ensure_transition("P1", OrderStatus.PENDING, OrderStatus.ASSIGNED)
-    for current, new in [(OrderStatus.DELIVERED, OrderStatus.PENDING), (OrderStatus.CANCELLED, OrderStatus.ASSIGNED),
-                         (OrderStatus.IN_TRANSIT, OrderStatus.CANCELLED), (OrderStatus.PENDING, OrderStatus.DELIVERED),
-                         (OrderStatus.ASSIGNED, OrderStatus.DELIVERED)]:
+    for current, new in [
+        (OrderStatus.DELIVERED, OrderStatus.PENDING),
+        (OrderStatus.CANCELLED, OrderStatus.ASSIGNED),
+        (OrderStatus.IN_TRANSIT, OrderStatus.CANCELLED),
+        (OrderStatus.PENDING, OrderStatus.DELIVERED),
+        (OrderStatus.ASSIGNED, OrderStatus.DELIVERED),
+    ]:
         with pytest.raises(InvalidTransitionError, match="não permitida"):
             ensure_transition("P1", current, new)
 
@@ -104,6 +122,7 @@ def test_loaders_report_clear_errors(tmp_path):
 
 def test_bundled_data_files_are_valid():
     from pathlib import Path
+
     data = Path(__file__).resolve().parent.parent / "data"
     assert len(load_orders(data / "orders.json")) >= 5
     assert len(load_couriers(data / "couriers.json")) >= 2
@@ -203,8 +222,18 @@ def test_m07_ensure_transition_accepts_plain_strings_and_never_crashes():
         ensure_transition("P1", None, OrderStatus.PENDING)
 
 
-@pytest.mark.parametrize("a,b,t", [("X", "Y", -1), ("X", "Y", float("nan")), ("X", "Y", True), ("X", "Y", "5"),
-                                   ("X", "", 1), ("X", " Y", 1), ("X", None, 1)])
+@pytest.mark.parametrize(
+    "a,b,t",
+    [
+        ("X", "Y", -1),
+        ("X", "Y", float("nan")),
+        ("X", "Y", True),
+        ("X", "Y", "5"),
+        ("X", "", 1),
+        ("X", " Y", 1),
+        ("X", None, 1),
+    ],
+)
 def test_m08_rejected_edge_leaves_graph_untouched(a, b, t):
     g = Graph()
     g.add_edge("A", "B", 1)
@@ -257,16 +286,16 @@ def test_m12_repeated_dependencies_are_collapsed_in_one_place_keeping_order():
 def test_with_status_validates_transition_and_manages_courier():
     pending = make_order("P1")
     assigned = with_status(pending, S.ASSIGNED, "D1")
-    assert with_status(assigned, S.IN_TRANSIT).assigned_to == "D1"          # mantém
-    assert with_status(assigned, S.PENDING).assigned_to is None             # libera
+    assert with_status(assigned, S.IN_TRANSIT).assigned_to == "D1"  # mantém
+    assert with_status(assigned, S.PENDING).assigned_to is None  # libera
     assert with_status(assigned, S.CANCELLED).assigned_to is None
     delivered = with_status(with_status(assigned, S.IN_TRANSIT), S.DELIVERED)
-    assert delivered.assigned_to == "D1"                                    # histórico
+    assert delivered.assigned_to == "D1"  # histórico
     with pytest.raises(InvalidTransitionError):
         with_status(pending, S.DELIVERED)
     with pytest.raises(ValidationError, match="assigned_to"):
-        with_status(pending, S.ASSIGNED)                                    # atribuir exige entregador
-    assert pending.status is S.PENDING                                      # original intocado
+        with_status(pending, S.ASSIGNED)  # atribuir exige entregador
+    assert pending.status is S.PENDING  # original intocado
 
 
 def test_random_walks_over_the_state_machine_respect_transitions_and_invariants():

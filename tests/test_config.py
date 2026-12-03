@@ -1,4 +1,5 @@
 """Configuração: validação, mensagens com o nome da variável e valores padrão."""
+
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,15 @@ def test_defaults_when_environment_is_empty():
 
 
 def test_valid_values_are_applied():
-    s = Settings.from_env({"TASKMIND_URGENT_WINDOW": "45.5", "TASKMIND_LOG_LEVEL": "debug", "TASKMIND_LOG_JSON": "no",
-                           "TASKMIND_DB_PATH": "x/y.db", "TASKMIND_DATA_DIR": "dados"})
+    s = Settings.from_env(
+        {
+            "TASKMIND_URGENT_WINDOW": "45.5",
+            "TASKMIND_LOG_LEVEL": "debug",
+            "TASKMIND_LOG_JSON": "no",
+            "TASKMIND_DB_PATH": "x/y.db",
+            "TASKMIND_DATA_DIR": "dados",
+        }
+    )
     assert (s.urgent_window_minutes, s.log_level, s.log_json) == (45.5, "DEBUG", False)
     assert s.db_path == Path("x/y.db") and s.data_dir == Path("dados")
 
@@ -39,7 +47,9 @@ def test_invalid_log_level_lists_valid_ones(raw):
         Settings.from_env({"TASKMIND_LOG_LEVEL": raw})
 
 
-@pytest.mark.parametrize("raw,expected", [("1", True), ("TRUE", True), ("on", True), ("0", False), ("False", False), ("off", False)])
+@pytest.mark.parametrize(
+    "raw,expected", [("1", True), ("TRUE", True), ("on", True), ("0", False), ("False", False), ("off", False)]
+)
 def test_log_json_flag_variants(raw, expected):
     assert Settings.from_env({"TASKMIND_LOG_JSON": raw}).log_json is expected
 
@@ -52,8 +62,13 @@ def test_invalid_log_json_flag_is_rejected_instead_of_silently_true():
 def test_direct_construction_is_validated_too():
     ok = dict(db_path=Path("a.db"), data_dir=Path("d"), log_level="warning", log_json=False, urgent_window_minutes=10)
     assert Settings(**ok).log_level == "WARNING"
-    for bad in ({"urgent_window_minutes": -1}, {"urgent_window_minutes": float("nan")}, {"urgent_window_minutes": True},
-                {"log_level": "LOUD"}, {"log_json": "yes"}):
+    for bad in (
+        {"urgent_window_minutes": -1},
+        {"urgent_window_minutes": float("nan")},
+        {"urgent_window_minutes": True},
+        {"log_level": "LOUD"},
+        {"log_json": "yes"},
+    ):
         with pytest.raises(ConfigurationError):
             Settings(**{**ok, **bad})
 

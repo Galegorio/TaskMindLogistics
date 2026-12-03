@@ -1,4 +1,5 @@
 """CLI de demonstração: ``python -m app.cli [--time 100] [--urgent-window 30]`` roda o pipeline sobre ``data/``."""
+
 from __future__ import annotations
 
 import argparse
@@ -44,8 +45,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """Ponto de entrada. Devolve 0 em sucesso e 2 em erro de configuração/dados (mensagem em stderr, sem traceback)."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--time", type=float, default=100, help="instante atual da simulação (minutos)")
-    parser.add_argument("--urgent-window", type=float, default=None,
-                        help="janela de urgência em minutos (padrão: TASKMIND_URGENT_WINDOW ou 30)")
+    parser.add_argument(
+        "--urgent-window",
+        type=float,
+        default=None,
+        help="janela de urgência em minutos (padrão: TASKMIND_URGENT_WINDOW ou 30)",
+    )
     args = parser.parse_args(argv)
     try:
         settings = Settings.from_env()

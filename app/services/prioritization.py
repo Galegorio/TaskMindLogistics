@@ -1,4 +1,5 @@
 """Missão 1 - Motor de prioridades."""
+
 from __future__ import annotations
 
 from typing import Iterable
@@ -20,15 +21,16 @@ def rank_key(order: Order, current_time: float, urgent_window: float = DEFAULT_U
     """Chave de ordenação, na ordem dos critérios do enunciado."""
     return (
         0 if is_urgent(order, current_time, urgent_window) else 1,  # 1) urgentes primeiro
-        -order.priority,                                            # 2) maior prioridade
-        order.deadline - current_time,                              # 3) menor tempo restante
-        order.created_at,                                           # 4) criado primeiro
-        order.id,                                                   # 5) desempate final por ID
+        -order.priority,  # 2) maior prioridade
+        order.deadline - current_time,  # 3) menor tempo restante
+        order.created_at,  # 4) criado primeiro
+        order.id,  # 5) desempate final por ID
     )
 
 
-def rank_orders(orders: Iterable[Order], current_time: float,
-                urgent_window: float = DEFAULT_URGENT_WINDOW) -> list[Order]:
+def rank_orders(
+    orders: Iterable[Order], current_time: float, urgent_window: float = DEFAULT_URGENT_WINDOW
+) -> list[Order]:
     """Fila de pedidos elegíveis, do mais para o menos prioritário.
 
     ``current_time`` deve ser finito e ``urgent_window`` >= 0 (``ValidationError`` caso contrário).
@@ -50,5 +52,7 @@ def explain_rank(order: Order, current_time: float, urgent_window: float = DEFAU
     ensure_finite_number(urgent_window, "urgent_window", minimum=0)
     restante = order.deadline - current_time
     grupo = "URGENTE" if is_urgent(order, current_time, urgent_window) else "normal"
-    return (f"{order.id}: grupo {grupo} (faltam {restante:g} min; urgente se <= {urgent_window:g}), "
-            f"prioridade {order.priority}, criado em {order.created_at:g}")
+    return (
+        f"{order.id}: grupo {grupo} (faltam {restante:g} min; urgente se <= {urgent_window:g}), "
+        f"prioridade {order.priority}, criado em {order.created_at:g}"
+    )

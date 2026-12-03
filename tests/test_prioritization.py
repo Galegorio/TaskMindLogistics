@@ -1,4 +1,5 @@
 """Missão 1."""
+
 import random
 from functools import cmp_to_key
 
@@ -27,12 +28,14 @@ def test_urgent_beats_higher_priority():
 def test_urgent_boundary_is_inclusive_at_30():
     assert is_urgent(make_order(deadline=30), 0) is True
     assert is_urgent(make_order(deadline=31), 0) is False
-    assert ids(rank_orders([make_order("N", priority=5, deadline=31), make_order("U", priority=1, deadline=30)], 0)) == ["U", "N"]
+    assert ids(
+        rank_orders([make_order("N", priority=5, deadline=31), make_order("U", priority=1, deadline=30)], 0)
+    ) == ["U", "N"]
 
 
 def test_overdue_orders_are_urgent_and_most_overdue_first():
-    a = make_order("A", priority=3, deadline=10)   # atrasado 40 min em t=50
-    b = make_order("B", priority=3, deadline=40)   # atrasado 10 min
+    a = make_order("A", priority=3, deadline=10)  # atrasado 40 min em t=50
+    b = make_order("B", priority=3, deadline=40)  # atrasado 10 min
     assert ids(rank_orders([b, a], 50)) == ["A", "B"]
 
 
@@ -51,7 +54,9 @@ def test_priority_then_remaining_time_then_created_then_id():
     assert ids(rank_orders([b, a], 0)) == ["A", "B"]
 
 
-@pytest.mark.parametrize("status", [OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.ASSIGNED, OrderStatus.IN_TRANSIT])
+@pytest.mark.parametrize(
+    "status", [OrderStatus.DELIVERED, OrderStatus.CANCELLED, OrderStatus.ASSIGNED, OrderStatus.IN_TRANSIT]
+)
 def test_non_candidates_never_appear(status):
     courier = "D1" if status in (OrderStatus.ASSIGNED, OrderStatus.IN_TRANSIT) else None
     assert rank_orders([make_order("X", status=status, assigned_to=courier)], 0) == []
@@ -100,8 +105,12 @@ def _cmp(a, b, now):
     ua, ub = a.deadline - now <= 30, b.deadline - now <= 30
     if ua != ub:
         return -1 if ua else 1
-    for x, y in ((-a.priority, -b.priority), (a.deadline - now, b.deadline - now),
-                 (a.created_at, b.created_at), (a.id, b.id)):
+    for x, y in (
+        (-a.priority, -b.priority),
+        (a.deadline - now, b.deadline - now),
+        (a.created_at, b.created_at),
+        (a.id, b.id),
+    ):
         if x != y:
             return -1 if x < y else 1
     return 0
@@ -114,8 +123,11 @@ def test_matches_independent_oracle_on_random_data():
         orders = []
         for i in range(150):
             created = rng.randint(0, 60)
-            orders.append(make_order(f"P{i:04d}", priority=rng.randint(1, 5), created_at=created,
-                                     deadline=created + rng.randint(0, 150)))
+            orders.append(
+                make_order(
+                    f"P{i:04d}", priority=rng.randint(1, 5), created_at=created, deadline=created + rng.randint(0, 150)
+                )
+            )
         expected = sorted(orders, key=cmp_to_key(lambda a, b: _cmp(a, b, now)))
         assert ids(rank_orders(orders, now)) == ids(expected)
 
@@ -124,6 +136,7 @@ def test_matches_independent_oracle_on_random_data():
 @pytest.mark.parametrize("bad", [None, "10", float("nan"), float("inf"), float("-inf"), True])
 def test_invalid_current_time_is_rejected_instead_of_crashing_or_misordering(bad):
     from app.domain.exceptions import ValidationError
+
     with pytest.raises(ValidationError, match="current_time"):
         rank_orders([make_order("A")], bad)
     with pytest.raises(ValidationError, match="current_time"):
@@ -133,6 +146,7 @@ def test_invalid_current_time_is_rejected_instead_of_crashing_or_misordering(bad
 @pytest.mark.parametrize("bad", [None, float("nan"), -1, float("inf"), True])
 def test_invalid_urgent_window_is_rejected(bad):
     from app.domain.exceptions import ValidationError
+
     with pytest.raises(ValidationError, match="urgent_window"):
         rank_orders([make_order("A")], 0, urgent_window=bad)
 
@@ -141,7 +155,7 @@ def test_urgent_window_changes_the_ranking():
     low_soon = make_order("A", priority=1, deadline=50)
     high_late = make_order("B", priority=5, deadline=200)
     assert ids(rank_orders([low_soon, high_late], 0, urgent_window=30)) == ["B", "A"]
-    assert ids(rank_orders([low_soon, high_late], 0, urgent_window=50)) == ["A", "B"]    # limite inclusivo
+    assert ids(rank_orders([low_soon, high_late], 0, urgent_window=50)) == ["A", "B"]  # limite inclusivo
     assert ids(rank_orders([low_soon, high_late], 0, urgent_window=60)) == ["A", "B"]
 
 

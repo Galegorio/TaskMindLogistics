@@ -1,4 +1,5 @@
 """Configuração carregada de variáveis de ambiente (nada de constantes espalhadas pelo código)."""
+
 from __future__ import annotations
 
 import os
@@ -70,7 +71,9 @@ def _parse_epoch(name: str, raw: object) -> str:
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado instante ISO-8601 com fuso, ex.: {DEFAULT_TASKMIND_API_EPOCH})") from exc
+        raise ConfigurationError(
+            f"{name} inválida: {raw!r} (esperado instante ISO-8601 com fuso, ex.: {DEFAULT_TASKMIND_API_EPOCH})"
+        ) from exc
     if parsed.tzinfo is None:
         raise ConfigurationError(f"{name} inválida: {raw!r} (informe o fuso, ex.: Z ou -03:00)")
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -98,13 +101,17 @@ class Settings:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "log_level", _parse_log_level("log_level", str(self.log_level)))
-        object.__setattr__(self, "urgent_window_minutes", _parse_window("urgent_window_minutes", self.urgent_window_minutes))
+        object.__setattr__(
+            self, "urgent_window_minutes", _parse_window("urgent_window_minutes", self.urgent_window_minutes)
+        )
         if not isinstance(self.log_json, bool):
             raise ConfigurationError(f"log_json deve ser booleano (recebido {self.log_json!r})")
         if not isinstance(self.taskmind_api_enabled, bool):
             raise ConfigurationError(f"taskmind_api_enabled deve ser booleano (recebido {self.taskmind_api_enabled!r})")
         object.__setattr__(self, "taskmind_api_url", _parse_url("taskmind_api_url", self.taskmind_api_url))
-        object.__setattr__(self, "taskmind_api_timeout", _parse_timeout("taskmind_api_timeout", self.taskmind_api_timeout))
+        object.__setattr__(
+            self, "taskmind_api_timeout", _parse_timeout("taskmind_api_timeout", self.taskmind_api_timeout)
+        )
         object.__setattr__(self, "taskmind_api_epoch", _parse_epoch("taskmind_api_epoch", self.taskmind_api_epoch))
 
     @classmethod
@@ -116,9 +123,15 @@ class Settings:
             data_dir=Path(env.get("TASKMIND_DATA_DIR", _ROOT / "data")),
             log_level=_parse_log_level("TASKMIND_LOG_LEVEL", env.get("TASKMIND_LOG_LEVEL", "INFO")),
             log_json=_parse_bool("TASKMIND_LOG_JSON", env.get("TASKMIND_LOG_JSON", "1")),
-            urgent_window_minutes=_parse_window("TASKMIND_URGENT_WINDOW", env.get("TASKMIND_URGENT_WINDOW", DEFAULT_URGENT_WINDOW)),
+            urgent_window_minutes=_parse_window(
+                "TASKMIND_URGENT_WINDOW", env.get("TASKMIND_URGENT_WINDOW", DEFAULT_URGENT_WINDOW)
+            ),
             taskmind_api_enabled=_parse_bool("TASKMIND_API_ENABLED", env.get("TASKMIND_API_ENABLED", "0")),
             taskmind_api_url=_parse_url("TASKMIND_API_URL", env.get("TASKMIND_API_URL", DEFAULT_TASKMIND_API_URL)),
-            taskmind_api_timeout=_parse_timeout("TASKMIND_API_TIMEOUT", env.get("TASKMIND_API_TIMEOUT", DEFAULT_TASKMIND_API_TIMEOUT)),
-            taskmind_api_epoch=_parse_epoch("TASKMIND_API_EPOCH", env.get("TASKMIND_API_EPOCH", DEFAULT_TASKMIND_API_EPOCH)),
+            taskmind_api_timeout=_parse_timeout(
+                "TASKMIND_API_TIMEOUT", env.get("TASKMIND_API_TIMEOUT", DEFAULT_TASKMIND_API_TIMEOUT)
+            ),
+            taskmind_api_epoch=_parse_epoch(
+                "TASKMIND_API_EPOCH", env.get("TASKMIND_API_EPOCH", DEFAULT_TASKMIND_API_EPOCH)
+            ),
         )

@@ -1,4 +1,5 @@
 """Missão 3."""
+
 import itertools
 import math
 import random
@@ -109,7 +110,7 @@ class CountingGraph(Graph):
 def test_stops_early_instead_of_scanning_whole_map():
     g = CountingGraph()
     for i in range(2000):
-        g.add_edge(f"N{i}", f"N{i+1}", 1)
+        g.add_edge(f"N{i}", f"N{i + 1}", 1)
     r = shortest_path(g, "N0", "N3")
     assert r.total_time == 3
     assert g.expansions <= 4  # N0..N3, nunca as outras ~2000 posições
@@ -118,7 +119,7 @@ def test_stops_early_instead_of_scanning_whole_map():
 def test_route_cache_memoizes():
     g = CountingGraph()
     for i in range(50):
-        g.add_edge(f"N{i}", f"N{i+1}", 1)
+        g.add_edge(f"N{i}", f"N{i + 1}", 1)
     cache = RouteCache(g)
     first = cache.get("N0", "N20")
     used = g.expansions
@@ -141,7 +142,7 @@ def _random_graph(rng, n=40, extra=60):
     names = [f"N{i}" for i in range(n)]
     for n_ in names:
         g.add_node(n_)
-    for i in range(1, n // 2):                      # metade conectada por uma árvore; o resto pode ficar isolado
+    for i in range(1, n // 2):  # metade conectada por uma árvore; o resto pode ficar isolado
         g.add_edge(names[i], names[rng.randrange(i)], rng.randint(0, 9))
     for _ in range(extra):
         g.add_edge(rng.choice(names), rng.choice(names), rng.randint(0, 9))
@@ -155,32 +156,32 @@ def test_cache_with_per_origin_tree_returns_exactly_the_same_routes_as_point_to_
         cache = RouteCache(g)
         for _q in range(400):
             a, b = rng.choice(names), rng.choice(names)
-            assert cache.get(a, b) == shortest_path(g, a, b)        # mesmo caminho, mesmo custo, mesmo found
-        assert cache.tree_runs > 0                                   # o modo "por origem" foi realmente exercitado
+            assert cache.get(a, b) == shortest_path(g, a, b)  # mesmo caminho, mesmo custo, mesmo found
+        assert cache.tree_runs > 0  # o modo "por origem" foi realmente exercitado
 
 
 def test_cache_runs_at_most_one_full_dijkstra_per_origin_and_only_from_the_second_destination():
     g = CountingGraph()
     for i in range(30):
-        g.add_edge(f"N{i}", f"N{i+1}", 1)
+        g.add_edge(f"N{i}", f"N{i + 1}", 1)
     cache = RouteCache(g)
     cache.get("N0", "N5")
-    assert cache.tree_runs == 0 and g.expansions <= 6               # 1ª consulta: ponto a ponto, com parada antecipada
+    assert cache.tree_runs == 0 and g.expansions <= 6  # 1ª consulta: ponto a ponto, com parada antecipada
     cache.get("N0", "N7")
-    assert cache.tree_runs == 1                                      # 2º destino diferente: Dijkstra completo
+    assert cache.tree_runs == 1  # 2º destino diferente: Dijkstra completo
     used = g.expansions
     for dest in ("N9", "N20", "N30", "N3"):
         assert cache.get("N0", dest).total_time == int(dest[1:])
-    assert cache.tree_runs == 1 and g.expansions == used            # nenhum cálculo novo para essa origem
+    assert cache.tree_runs == 1 and g.expansions == used  # nenhum cálculo novo para essa origem
     cache.get("N10", "N11")
-    assert cache.tree_runs == 1                                      # outra origem, 1ª consulta: não roda árvore
+    assert cache.tree_runs == 1  # outra origem, 1ª consulta: não roda árvore
 
 
 def test_cache_errors_and_unreachable_in_tree_mode():
     g = make_graph(("A", "B", 1), ("X", "Y", 1))
     cache = RouteCache(g)
     cache.get("A", "B")
-    assert cache.get("A", "Y").found is False                       # 2º destino -> árvore; inalcançável
+    assert cache.get("A", "Y").found is False  # 2º destino -> árvore; inalcançável
     assert cache.get("A", "A").path == ("A",)
     with pytest.raises(UnknownLocationError):
         cache.get("A", "ZZ")

@@ -1,4 +1,5 @@
 """Missão 2 - Dependências entre pedidos: validação, ciclos, ordem topológica e bloqueios."""
+
 from __future__ import annotations
 
 from collections import deque
@@ -30,8 +31,7 @@ def index_orders(orders: Iterable[Order]) -> dict[str, Order]:
 def unsatisfied_dependencies(order: Order, by_id: Mapping[str, Order]) -> tuple[str, ...]:
     """Dependências ainda não entregues. ID inexistente ou dependência cancelada contam como não satisfeitas."""
     return tuple(
-        d for d in order.dependencies
-        if (dep := by_id.get(d)) is None or dep.status is not OrderStatus.DELIVERED
+        d for d in order.dependencies if (dep := by_id.get(d)) is None or dep.status is not OrderStatus.DELIVERED
     )
 
 
@@ -102,7 +102,7 @@ def _find_cycle(by_id: Mapping[str, Order], deps_of: Mapping[str, tuple[str, ...
     while True:
         nxt = next(d for d in deps_of[current] if d in remaining)
         if nxt in position:
-            return path[position[nxt]:] + [nxt]
+            return path[position[nxt] :] + [nxt]
         position[nxt] = len(path)
         path.append(nxt)
         current = nxt

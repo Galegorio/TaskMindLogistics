@@ -12,6 +12,7 @@ Decisões e limitações (também no README):
 * Prazo impossível NÃO bloqueia a atribuição: o pedido é atribuído ao entregador mais rápido e marcado
   ``late=True`` (risco sinalizado). Só fica sem atribuição se nenhum entregador for elegível.
 """
+
 from __future__ import annotations
 
 import logging
@@ -72,9 +73,14 @@ class _CourierState:
     remaining: float
 
 
-def assign_orders(orders: Iterable[Order], couriers: Iterable[Courier], graph: GraphLike,
-                  current_time: float, route_cache: Optional[RouteCache] = None,
-                  urgent_window: float = DEFAULT_URGENT_WINDOW) -> AssignmentPlan:
+def assign_orders(
+    orders: Iterable[Order],
+    couriers: Iterable[Courier],
+    graph: GraphLike,
+    current_time: float,
+    route_cache: Optional[RouteCache] = None,
+    urgent_window: float = DEFAULT_URGENT_WINDOW,
+) -> AssignmentPlan:
     """Atribui pedidos elegíveis a entregadores ativos e disponíveis (``available_at <= current_time``).
 
     ``urgent_window`` (minutos) define o que é pedido urgente no ranking (padrão: ``DEFAULT_URGENT_WINDOW``).
@@ -147,16 +153,27 @@ def assign_orders(orders: Iterable[Order], couriers: Iterable[Courier], graph: G
         _, cid, travel, eta, late = best
         st = states[cid]
         if late:
-            motivo = (f"RISCO: ETA {eta:g} > prazo {order.deadline:g} (+{eta - order.deadline:g} min); "
-                      f"era o entregador mais rápido entre {candidates} candidato(s)")
+            motivo = (
+                f"RISCO: ETA {eta:g} > prazo {order.deadline:g} (+{eta - order.deadline:g} min); "
+                f"era o entregador mais rápido entre {candidates} candidato(s)"
+            )
         else:
-            motivo = (f"chega no prazo (ETA {eta:g} <= {order.deadline:g}); menor viagem ({travel:g} min) "
-                      f"entre {candidates} candidato(s) no prazo, desempate por ID")
+            motivo = (
+                f"chega no prazo (ETA {eta:g} <= {order.deadline:g}); menor viagem ({travel:g} min) "
+                f"entre {candidates} candidato(s) no prazo, desempate por ID"
+            )
         assignments.append(Assignment(order.id, cid, st.ready_at, travel, eta, late, motivo))
         st.location, st.ready_at, st.remaining = order.destination, eta, st.remaining - order.weight
         if late:
-            log_event(log, "order_at_risk", level=logging.WARNING, order_id=order.id, courier_id=cid,
-                      eta=eta, deadline=order.deadline)
+            log_event(
+                log,
+                "order_at_risk",
+                level=logging.WARNING,
+                order_id=order.id,
+                courier_id=cid,
+                eta=eta,
+                deadline=order.deadline,
+            )
 
     log_event(log, "assignment_plan", assigned=len(assignments), unassigned=len(unassigned), blocked=len(blocked))
     return AssignmentPlan(tuple(assignments), tuple(unassigned), blocked)

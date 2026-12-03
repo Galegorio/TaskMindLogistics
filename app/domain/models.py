@@ -8,6 +8,7 @@ Invariantes garantidas na construção (qualquer violação levanta ``Validation
 * IDs, destinos e nomes de locais são textos não vazios, sem espaços nas pontas.
 * Campos desconhecidos em JSON são rejeitados (um typo como ``"dependecies"`` não pode virar "sem dependências").
 """
+
 from __future__ import annotations
 
 import difflib
@@ -17,8 +18,13 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Optional
 
-from app.domain.exceptions import (InvalidTransitionError, NegativeWeightError, SelfDependencyError,
-                                   UnknownLocationError, ValidationError)
+from app.domain.exceptions import (
+    InvalidTransitionError,
+    NegativeWeightError,
+    SelfDependencyError,
+    UnknownLocationError,
+    ValidationError,
+)
 
 
 class OrderStatus(str, Enum):
@@ -48,8 +54,18 @@ ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
 }
 
 _TEXT_RULE = "texto não vazio e sem espaços nas pontas"
-_ORDER_FIELDS = ("id", "title", "priority", "created_at", "deadline", "weight", "destination",
-                 "dependencies", "status", "assigned_to")
+_ORDER_FIELDS = (
+    "id",
+    "title",
+    "priority",
+    "created_at",
+    "deadline",
+    "weight",
+    "destination",
+    "dependencies",
+    "status",
+    "assigned_to",
+)
 _COURIER_FIELDS = ("id", "location", "capacity", "available_at", "active")
 _KEEP: Any = object()
 
@@ -145,8 +161,10 @@ class Order:
         if status in COMMITTED_STATUSES and self.assigned_to is None:
             raise ValidationError(f"{ctx}: status {status.value!r} exige 'assigned_to' (entregador responsável)")
         if status in NO_COURIER_STATUSES and self.assigned_to is not None:
-            raise ValidationError(f"{ctx}: status {status.value!r} não pode ter 'assigned_to' "
-                                  f"(recebido {self.assigned_to!r}); libere a atribuição antes")
+            raise ValidationError(
+                f"{ctx}: status {status.value!r} não pode ter 'assigned_to' "
+                f"(recebido {self.assigned_to!r}); libere a atribuição antes"
+            )
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "Order":
@@ -163,9 +181,16 @@ class Order:
         if not isinstance(deps, (list, tuple)):
             raise ValidationError(f"{ctx}: 'dependencies' deve ser uma lista")
         return cls(
-            id=data["id"], title=data["title"], priority=data["priority"], created_at=data["created_at"],
-            deadline=data["deadline"], weight=data["weight"], destination=data["destination"],
-            dependencies=tuple(deps), status=data.get("status", "pending"), assigned_to=data.get("assigned_to"),
+            id=data["id"],
+            title=data["title"],
+            priority=data["priority"],
+            created_at=data["created_at"],
+            deadline=data["deadline"],
+            weight=data["weight"],
+            destination=data["destination"],
+            dependencies=tuple(deps),
+            status=data.get("status", "pending"),
+            assigned_to=data.get("assigned_to"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -226,8 +251,13 @@ class Courier:
         faltando = [k for k in ("id", "location", "capacity") if k not in data]
         if faltando:
             raise ValidationError(f"{ctx}: campo(s) ausente(s): {', '.join(faltando)}")
-        return cls(id=data["id"], location=data["location"], capacity=data["capacity"],
-                   available_at=data.get("available_at", 0), active=data.get("active", True))
+        return cls(
+            id=data["id"],
+            location=data["location"],
+            capacity=data["capacity"],
+            available_at=data.get("available_at", 0),
+            active=data.get("active", True),
+        )
 
 
 class Graph:

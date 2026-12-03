@@ -1,4 +1,5 @@
 """Integração com a TaskMindAPI: mapeamento, cliente (servidor fake local), comparação e fallback."""
+
 from __future__ import annotations
 
 import json
@@ -34,6 +35,7 @@ def _answer(ranked, now=EPOCH, strategy="CONTEXTUAL"):
 
 
 # ---------- servidor fake ----------
+
 
 class _Fake:
     """Estado do servidor fake: respostas programadas e requisições recebidas."""
@@ -82,12 +84,15 @@ def _client(fake, **kw):
 
 
 def _settings(fake=None, **kw):
-    base = dict(taskmind_api_enabled=True, taskmind_api_url=fake.url if fake else "http://127.0.0.1:9", taskmind_api_timeout=2)
+    base = dict(
+        taskmind_api_enabled=True, taskmind_api_url=fake.url if fake else "http://127.0.0.1:9", taskmind_api_timeout=2
+    )
     base.update(kw)
     return replace(Settings.from_env({}), **base)
 
 
 # ---------- mapeamento ----------
+
 
 def test_minutes_become_instants_from_the_epoch():
     assert to_instant(EPOCH, 0) == "2026-01-01T00:00:00Z"
@@ -109,8 +114,14 @@ def test_request_has_only_candidates_and_flags_blocked_orders():
     body = req.to_json()
     assert body["strategy"] == "CONTEXTUAL" and body["urgentWindowMinutes"] == 30
     assert body["now"] == "2026-01-01T00:10:00Z"
-    assert body["tasks"][0] == {"id": "A", "priority": 5, "createdAt": "2026-01-01T00:00:00Z",
-                                "status": "PENDING", "blocked": False, "dueAt": "2026-01-01T01:00:00Z"}
+    assert body["tasks"][0] == {
+        "id": "A",
+        "priority": 5,
+        "createdAt": "2026-01-01T00:00:00Z",
+        "status": "PENDING",
+        "blocked": False,
+        "dueAt": "2026-01-01T01:00:00Z",
+    }
 
 
 def test_ranked_orders_ignores_unknown_ids_and_keeps_api_order():
@@ -119,6 +130,7 @@ def test_ranked_orders_ignores_unknown_ids_and_keeps_api_order():
 
 
 # ---------- cliente ----------
+
 
 def test_health(fake):
     fake.responses = [(200, {"status": "ok"})]
@@ -180,17 +192,20 @@ def test_non_utf8_response_is_a_contract_error_and_not_retried(fake):
     assert len(fake.requests) == 1
 
 
-@pytest.mark.parametrize("answer, reason", [
-    (_answer(["A", "B"], strategy="BASIC"), "estratégia"),
-    (_answer(["A", "B"], now="2026-01-01T00:05:00Z"), "instante"),
-    (_answer(["A", "B"], now="ontem"), "now"),
-    (_answer(["A", "B"], now="2026-01-01T00:00:00"), "now"),  # sem fuso
-    (_answer(["A", "B"], strategy="NOVA"), "strategy"),
-    (_answer(["A", "B", "X"]), "inesperados=['X']"),
-    (_answer(["A"]), "ausentes=['B']"),
-    (_answer(["A", "A", "B"]), "repetidos"),
-    (_answer(["A", "B", "Z"]), "inesperados=['Z']"),  # Z está bloqueada: a API nunca a devolve
-])
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        (_answer(["A", "B"], strategy="BASIC"), "estratégia"),
+        (_answer(["A", "B"], now="2026-01-01T00:05:00Z"), "instante"),
+        (_answer(["A", "B"], now="ontem"), "now"),
+        (_answer(["A", "B"], now="2026-01-01T00:00:00"), "now"),  # sem fuso
+        (_answer(["A", "B"], strategy="NOVA"), "strategy"),
+        (_answer(["A", "B", "X"]), "inesperados=['X']"),
+        (_answer(["A"]), "ausentes=['B']"),
+        (_answer(["A", "A", "B"]), "repetidos"),
+        (_answer(["A", "B", "Z"]), "inesperados=['Z']"),  # Z está bloqueada: a API nunca a devolve
+    ],
+)
 def test_response_must_be_the_answer_to_this_request(fake, answer, reason):
     fake.responses = [(200, answer)]
     req = build_rank_request([make_order("A"), make_order("B"), make_order("Z", dependencies=("A",))], 0, 30, EPOCH)
@@ -233,6 +248,7 @@ def test_connection_refused_is_unavailable():
 
 # ---------- comparação ----------
 
+
 def test_compare_equal_and_different():
     assert compare(["A", "B"], ["A", "B"]).equal
     c = compare(["A", "B", "C"], ["B", "A", "D"])
@@ -245,9 +261,14 @@ def test_compare_equal_and_different():
 
 # ---------- modo experimental e fallback ----------
 
+
 def _orders():
-    return [make_order("A", priority=2, deadline=500), make_order("B", priority=5, deadline=500),
-            make_order("U", priority=1, deadline=20), make_order("Z", dependencies=("A",))]
+    return [
+        make_order("A", priority=2, deadline=500),
+        make_order("B", priority=5, deadline=500),
+        make_order("U", priority=1, deadline=20),
+        make_order("Z", dependencies=("A",)),
+    ]
 
 
 def test_disabled_integration_never_calls_the_api(fake):
@@ -300,6 +321,7 @@ def test_malformed_api_answer_also_falls_back(fake):
 
 # ---------- configuração ----------
 
+
 def test_integration_is_off_by_default():
     s = Settings.from_env({})
     assert s.taskmind_api_enabled is False
@@ -308,24 +330,33 @@ def test_integration_is_off_by_default():
 
 
 def test_integration_settings_are_read_and_normalised():
-    s = Settings.from_env({"TASKMIND_API_ENABLED": "true", "TASKMIND_API_URL": "https://api.exemplo.com/",
-                           "TASKMIND_API_TIMEOUT": "2.5", "TASKMIND_API_EPOCH": "2026-03-01T00:00:00-03:00"})
+    s = Settings.from_env(
+        {
+            "TASKMIND_API_ENABLED": "true",
+            "TASKMIND_API_URL": "https://api.exemplo.com/",
+            "TASKMIND_API_TIMEOUT": "2.5",
+            "TASKMIND_API_EPOCH": "2026-03-01T00:00:00-03:00",
+        }
+    )
     assert s.taskmind_api_enabled and s.taskmind_api_url == "https://api.exemplo.com"
     assert s.taskmind_api_timeout == 2.5 and s.taskmind_api_epoch == "2026-03-01T03:00:00Z"
 
 
-@pytest.mark.parametrize("env,name", [
-    ({"TASKMIND_API_ENABLED": "talvez"}, "TASKMIND_API_ENABLED"),
-    ({"TASKMIND_API_URL": "localhost:8080"}, "TASKMIND_API_URL"),
-    ({"TASKMIND_API_URL": "ftp://x"}, "TASKMIND_API_URL"),
-    ({"TASKMIND_API_URL": "http://"}, "TASKMIND_API_URL"),
-    ({"TASKMIND_API_TIMEOUT": "0"}, "TASKMIND_API_TIMEOUT"),
-    ({"TASKMIND_API_TIMEOUT": "-1"}, "TASKMIND_API_TIMEOUT"),
-    ({"TASKMIND_API_TIMEOUT": "abc"}, "TASKMIND_API_TIMEOUT"),
-    ({"TASKMIND_API_TIMEOUT": "nan"}, "TASKMIND_API_TIMEOUT"),
-    ({"TASKMIND_API_EPOCH": "ontem"}, "TASKMIND_API_EPOCH"),
-    ({"TASKMIND_API_EPOCH": "2026-01-01T00:00:00"}, "TASKMIND_API_EPOCH"),
-])
+@pytest.mark.parametrize(
+    "env,name",
+    [
+        ({"TASKMIND_API_ENABLED": "talvez"}, "TASKMIND_API_ENABLED"),
+        ({"TASKMIND_API_URL": "localhost:8080"}, "TASKMIND_API_URL"),
+        ({"TASKMIND_API_URL": "ftp://x"}, "TASKMIND_API_URL"),
+        ({"TASKMIND_API_URL": "http://"}, "TASKMIND_API_URL"),
+        ({"TASKMIND_API_TIMEOUT": "0"}, "TASKMIND_API_TIMEOUT"),
+        ({"TASKMIND_API_TIMEOUT": "-1"}, "TASKMIND_API_TIMEOUT"),
+        ({"TASKMIND_API_TIMEOUT": "abc"}, "TASKMIND_API_TIMEOUT"),
+        ({"TASKMIND_API_TIMEOUT": "nan"}, "TASKMIND_API_TIMEOUT"),
+        ({"TASKMIND_API_EPOCH": "ontem"}, "TASKMIND_API_EPOCH"),
+        ({"TASKMIND_API_EPOCH": "2026-01-01T00:00:00"}, "TASKMIND_API_EPOCH"),
+    ],
+)
 def test_invalid_integration_settings_name_the_variable(env, name):
     with pytest.raises(ConfigurationError, match=name):
         Settings.from_env(env)

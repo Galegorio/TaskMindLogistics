@@ -3,6 +3,7 @@
 Os limites abaixo espelham os da API (``RankRequest.MAX_TASKS`` e ``RankItem.MAX_ID_LENGTH`` no Java): o cliente
 os confere antes de enviar, para não gastar uma chamada que a API recusaria.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -47,8 +48,13 @@ class RankTask:
         return self.status not in _CLOSED and not self.blocked
 
     def to_json(self) -> dict[str, Any]:
-        body: dict[str, Any] = {"id": self.id, "priority": self.priority, "createdAt": self.created_at,
-                                "status": self.status, "blocked": self.blocked}
+        body: dict[str, Any] = {
+            "id": self.id,
+            "priority": self.priority,
+            "createdAt": self.created_at,
+            "status": self.status,
+            "blocked": self.blocked,
+        }
         if self.due_at is not None:
             body["dueAt"] = self.due_at
         return body
@@ -72,8 +78,12 @@ class RankRequest:
                 raise ValueError(f"id vazio ou com mais de {MAX_ID_LENGTH} caracteres: {task.id[:20]!r}...")
 
     def to_json(self) -> dict[str, Any]:
-        return {"strategy": self.strategy, "now": self.now, "urgentWindowMinutes": self.urgent_window_minutes,
-                "tasks": [t.to_json() for t in self.tasks]}
+        return {
+            "strategy": self.strategy,
+            "now": self.now,
+            "urgentWindowMinutes": self.urgent_window_minutes,
+            "tasks": [t.to_json() for t in self.tasks],
+        }
 
 
 @dataclass(frozen=True)
@@ -119,5 +129,6 @@ class RankResponse:
         if got != expected:
             unknown = sorted(got - expected)[:5]
             missing = sorted(expected - got)[:5]
-            raise ValueError(f"ids devolvidos não batem com os elegíveis enviados: inesperados={unknown} "
-                             f"ausentes={missing}")
+            raise ValueError(
+                f"ids devolvidos não batem com os elegíveis enviados: inesperados={unknown} ausentes={missing}"
+            )

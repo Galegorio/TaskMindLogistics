@@ -3,6 +3,7 @@
 Retentativas: só em operações seguras de repetir. O ranking não grava nada na API, então é seguro; falhas de
 conexão, timeout e respostas 5xx são repetidas até ``retries`` vezes. Erros 4xx nunca são repetidos.
 """
+
 from __future__ import annotations
 
 import json
@@ -23,8 +24,14 @@ log = logging.getLogger("taskmind.integration")
 
 
 class TaskMindClient:
-    def __init__(self, base_url: str, timeout: float = 5.0, retries: int = 2, backoff: float = 0.2,
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 5.0,
+        retries: int = 2,
+        backoff: float = 0.2,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self.retries = max(0, retries)
@@ -68,8 +75,12 @@ class TaskMindClient:
             if attempt:
                 self._sleep(self.backoff * attempt)
                 log.warning("tentativa %d de %d para %s %s", attempt + 1, self.retries + 1, method, path)
-            req = urllib.request.Request(self.base_url + path, data=payload, method=method,
-                                         headers={"Content-Type": "application/json", "Accept": "application/json"})
+            req = urllib.request.Request(
+                self.base_url + path,
+                data=payload,
+                method=method,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     content = resp.read()
@@ -87,8 +98,9 @@ class TaskMindClient:
                 raw = content.decode("utf-8")
             except UnicodeDecodeError as exc:
                 # a API sempre responde UTF-8; outra codificação é quebra de contrato, não falha transitória
-                raise TaskMindApiResponseError(f"{method} {path}: resposta não é UTF-8 válido", None,
-                                               content[:200].decode("utf-8", "replace")) from exc
+                raise TaskMindApiResponseError(
+                    f"{method} {path}: resposta não é UTF-8 válido", None, content[:200].decode("utf-8", "replace")
+                ) from exc
             try:
                 parsed = json.loads(raw)
             except json.JSONDecodeError as exc:
