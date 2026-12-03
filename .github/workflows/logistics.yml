@@ -31,4 +31,7 @@ jobs:
         run: mypy
 
       - name: Executar testes
-        run: pytest -v
+        run: coverage run -m pytest -v
+
+      - name: Verificar cobertura mínima
+        run: coverage report

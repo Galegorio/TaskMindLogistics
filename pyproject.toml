@@ -15,7 +15,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["fastapi.Body", "fastapi.Header"]  # forma padrão de declarar parâmetros no FastAPI
+extend-immutable-calls = ["fastapi.Body", "fastapi.Header", "fastapi.Query"]  # forma padrão de declarar parâmetros no FastAPI
 
 [tool.mypy]
 python_version = "3.10"
@@ -24,3 +24,9 @@ ignore_missing_imports = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 check_untyped_defs = true
+
+[tool.coverage.run]
+source = ["app"]
+
+[tool.coverage.report]
+fail_under = 95
