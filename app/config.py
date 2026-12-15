@@ -23,6 +23,8 @@ DEFAULT_TASKMIND_API_TIMEOUT = 5.0  # segundos
 DEFAULT_TASKMIND_API_EPOCH = "2026-01-01T00:00:00Z"  # instante que corresponde ao minuto 0 do Logistics
 DEFAULT_AUTH_AUDIENCE = "taskmind-logistics"  # "aud" exigido nos tokens da API REST
 DEFAULT_AUTH_WRITE_ROLE = "logistics-operator"  # papel de realm exigido para alterar dados
+DEFAULT_RATE_LIMIT_CAPACITY = 120  # requisições em rajada por cliente (0 desliga o limite)
+DEFAULT_RATE_LIMIT_REFILL = 20.0  # requisições por segundo, em regime, por cliente
 _ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -89,6 +91,26 @@ def _parse_timeout(name: str, raw: object) -> float:
     return value
 
 
+def _parse_capacity(name: str, raw: object) -> int:
+    try:
+        value = int(str(raw).strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado inteiro >= 0; 0 desliga)") from exc
+    if value < 0:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado inteiro >= 0; 0 desliga)")
+    return value
+
+
+def _parse_refill(name: str, raw: object) -> float:
+    try:
+        value = float(str(raw).strip())
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número > 0)") from exc
+    if not value > 0 or value == float("inf"):
+        raise ConfigurationError(f"{name} inválida: {raw!r} (esperado número > 0)")
+    return value
+
+
 def _parse_epoch(name: str, raw: object) -> str:
     text = str(raw).strip()
     try:
@@ -119,6 +141,8 @@ class Settings:
     Segurança da API REST: TASKMIND_AUTH_ISSUER e TASKMIND_AUTH_JWKS_URL ligam a exigência de token (JWT);
     TASKMIND_AUTH_AUDIENCE e TASKMIND_AUTH_WRITE_ROLE ajustam audiência e papel de escrita. TASKMIND_SERVER_CLOCK=1
     faz as operações reais usarem o relógio do servidor (minutos desde TASKMIND_API_EPOCH) em vez do enviado.
+    TASKMIND_RATE_LIMIT_CAPACITY (rajada; 0 desliga) e TASKMIND_RATE_LIMIT_REFILL (por segundo) limitam as requisições
+    de cada cliente.
     Valores inválidos levantam ``ConfigurationError`` citando a variável.
     """
 
@@ -141,6 +165,8 @@ class Settings:
     taskmind_api_token_url: str = ""
     taskmind_api_client_id: str = ""
     taskmind_api_client_secret: str = field(default="", repr=False)  # nunca em log nem em repr
+    rate_limit_capacity: int = DEFAULT_RATE_LIMIT_CAPACITY
+    rate_limit_refill: float = DEFAULT_RATE_LIMIT_REFILL
 
     @property
     def auth_enabled(self) -> bool:
@@ -177,6 +203,16 @@ class Settings:
         for name in ("auth_audience", "auth_write_role"):
             if not str(getattr(self, name)).strip():
                 raise ConfigurationError(f"{name} não pode ser vazio")
+        capacity = self.rate_limit_capacity
+        if isinstance(capacity, bool) or not isinstance(capacity, int) or capacity < 0:
+            raise ConfigurationError(f"TASKMIND_RATE_LIMIT_CAPACITY deve ser inteiro >= 0 (recebido {capacity!r})")
+        try:
+            refill = ensure_finite_number(self.rate_limit_refill, "TASKMIND_RATE_LIMIT_REFILL", minimum=0)
+        except ValidationError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        if capacity and not refill > 0:
+            raise ConfigurationError("TASKMIND_RATE_LIMIT_REFILL deve ser maior que zero com o limite ligado")
+        object.__setattr__(self, "rate_limit_refill", float(refill))
         if self.taskmind_api_token_url or self.taskmind_api_client_id or self.taskmind_api_client_secret:
             object.__setattr__(
                 self, "taskmind_api_token_url", _parse_url("TASKMIND_API_TOKEN_URL", self.taskmind_api_token_url)
@@ -218,4 +254,10 @@ class Settings:
             taskmind_api_token_url=env.get("TASKMIND_API_TOKEN_URL", "").strip(),
             taskmind_api_client_id=env.get("TASKMIND_API_CLIENT_ID", "").strip(),
             taskmind_api_client_secret=env.get("TASKMIND_API_CLIENT_SECRET", ""),
+            rate_limit_capacity=_parse_capacity(
+                "TASKMIND_RATE_LIMIT_CAPACITY", env.get("TASKMIND_RATE_LIMIT_CAPACITY", DEFAULT_RATE_LIMIT_CAPACITY)
+            ),
+            rate_limit_refill=_parse_refill(
+                "TASKMIND_RATE_LIMIT_REFILL", env.get("TASKMIND_RATE_LIMIT_REFILL", DEFAULT_RATE_LIMIT_REFILL)
+            ),
         )

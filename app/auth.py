@@ -2,11 +2,17 @@
 
 Com ela ligada, toda rota exige ``Authorization: Bearer <token>``, menos ``/health`` e ``/ready`` (sondas). O token
 precisa de assinatura válida (chaves do JWKS do provedor, só algoritmos assimétricos), emissor, audiência, validade e
-``sub``. Ler (GET) basta o token; alterar exige o papel de realm ``TASKMIND_AUTH_WRITE_ROLE``.
+``sub``. Nas rotas sem organização, ler (GET) basta o token e alterar exige o papel de realm
+``TASKMIND_AUTH_WRITE_ROLE``; nas rotas ``/organizations/{id}/...`` vale o papel na organização (``app.tenancy``).
+
+Um ``kid`` desconhecido faz buscar as chaves de novo no provedor (rotação de chaves), mas no máximo uma vez a cada
+``JWKS_REFRESH_SECONDS``: tokens com ``kid`` inventado não viram uma enxurrada de requisições ao provedor.
 """
 
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable, Collection
 from typing import Any
 
@@ -21,18 +27,47 @@ READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 #: Tolerância de relógio entre a API e o provedor (segundos).
 LEEWAY_SECONDS = 30
 MAX_SUBJECT_LENGTH = 255
+JWKS_REFRESH_SECONDS = 60.0
+#: Prefixo das rotas por organização: a permissão vem do papel na organização, não do papel de realm.
+ORGANIZATION_PREFIX = "/organizations/"
 
 
 class TokenVerifier:
     """Valida tokens contra o provedor. As chaves do JWKS ficam em cache e são rebuscadas para um ``kid`` novo."""
 
-    def __init__(self, issuer: str, jwks_url: str, audience: str, jwks_client: Any = None) -> None:
+    def __init__(
+        self,
+        issuer: str,
+        jwks_url: str,
+        audience: str,
+        jwks_client: Any = None,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         import jwt  # dependência opcional: só quando a autenticação está ligada
 
         self._jwt = jwt
         self.issuer = issuer
         self.audience = audience
         self._jwks = jwks_client or jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=300, timeout=5)
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._next_refresh = float("-inf")
+
+    def _signing_key(self, token: str) -> Any:
+        jwt = self._jwt
+        kid = jwt.get_unverified_header(token).get("kid")
+        found = _match(self._jwks.get_signing_keys(), kid)
+        if found is None:
+            now = self._clock()
+            with self._lock:
+                allowed = now >= self._next_refresh
+                if allowed:
+                    self._next_refresh = now + JWKS_REFRESH_SECONDS
+            if allowed:
+                found = _match(self._jwks.get_signing_keys(refresh=True), kid)
+        if found is None:
+            raise jwt.PyJWKClientError("kid desconhecido")
+        return found.key
 
     def verify(self, token: str) -> dict[str, Any]:
         """Claims do token válido.
@@ -42,7 +77,7 @@ class TokenVerifier:
         """
         jwt = self._jwt
         try:
-            key = self._jwks.get_signing_key_from_jwt(token).key
+            key = self._signing_key(token)
             claims: dict[str, Any] = jwt.decode(
                 token,
                 key,
@@ -60,6 +95,14 @@ class TokenVerifier:
         if not isinstance(sub, str) or not sub.strip() or len(sub) > MAX_SUBJECT_LENGTH:
             raise UnauthorizedError("token de acesso inválido ou expirado")
         return claims
+
+
+def _match(keys: Any, kid: Any) -> Any:
+    """Chave com esse ``kid``; sem ``kid`` no token, só vale se o provedor tiver uma chave só."""
+    keys = list(keys)
+    if kid is None:
+        return keys[0] if len(keys) == 1 else None
+    return next((k for k in keys if k.key_id == kid), None)
 
 
 def realm_roles(claims: dict[str, Any]) -> Collection[str]:
@@ -88,6 +131,7 @@ def authorize(
     if path in PUBLIC_PATHS:
         return None
     claims = verify(bearer_token(authorization))
-    if method.upper() not in READ_METHODS and write_role not in realm_roles(claims):
+    organization_route = path.startswith(ORGANIZATION_PREFIX)
+    if not organization_route and method.upper() not in READ_METHODS and write_role not in realm_roles(claims):
         raise ForbiddenError(f"alterar dados exige o papel {write_role!r}")
     return str(claims["sub"])

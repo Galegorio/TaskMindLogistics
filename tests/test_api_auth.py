@@ -32,20 +32,23 @@ OTHER_KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
 
 
 class _Jwks:
-    """No lugar do PyJWKClient: devolve sempre a chave pública de teste."""
+    """No lugar do PyJWKClient: o conjunto de chaves do provedor (só a de teste, ``kid`` "k1")."""
 
-    def get_signing_key_from_jwt(self, _token):
-        return jwt.PyJWK.from_dict(
-            {**jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key(), as_dict=True), "alg": "RS256"}
-        )
+    def __init__(self):
+        self.refreshes = 0
+
+    def get_signing_keys(self, refresh=False):
+        self.refreshes += refresh
+        jwk = {**jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key(), as_dict=True), "alg": "RS256", "kid": "k1"}
+        return [jwt.PyJWK.from_dict(jwk)]
 
 
-def token(sub="ana", roles=("logistics-operator",), key=KEY, alg="RS256", **claims):
+def token(sub="ana", roles=("logistics-operator",), key=KEY, alg="RS256", headers=None, **claims):
     now = int(time.time())
     body = {"iss": ISSUER, "aud": AUDIENCE, "sub": sub, "iat": now, "exp": now + 300}
     body["realm_access"] = {"roles": list(roles)}
     body.update(claims)
-    return {"Authorization": "Bearer " + jwt.encode(body, key, algorithm=alg)}
+    return {"Authorization": "Bearer " + jwt.encode(body, key, algorithm=alg, headers=headers)}
 
 
 def settings(tmp_path, **kw):

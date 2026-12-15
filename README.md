@@ -456,6 +456,8 @@ As variáveis de ambiente são lidas em `app/config.py` e validadas durante a in
 | `TASKMIND_SERVER_CLOCK` | `0` | `1` faz atribuir, sair, entregar e confirmar o plano usarem o relógio do servidor (minutos desde `TASKMIND_API_EPOCH`); `current_time` no corpo dessas operações passa a ser recusado (`422`). `/plan`, `/rank` e `/simulate` continuam aceitando o horário do cliente. |
 | `TASKMIND_API_TOKEN_URL` | vazio | Endpoint de token do Keycloak. Com client id e segredo, a comparação de ranking usa `/api/v1/prioritization/rank` com token (*client credentials*). |
 | `TASKMIND_API_CLIENT_ID` / `TASKMIND_API_CLIENT_SECRET` | vazio | Credenciais do cliente de serviço na TaskMindAPI. O segredo nunca aparece em log. |
+| `TASKMIND_RATE_LIMIT_CAPACITY` | `120` | Requisições em rajada por cliente (usuário do token ou, sem token, endereço IP). `0` desliga o limite. |
+| `TASKMIND_RATE_LIMIT_REFILL` | `20` | Requisições por segundo, em regime, por cliente. Acima do limite: `429` com `Retry-After`. |
 
 A CLI também aceita `--urgent-window`, que sobrepõe o valor definido em `TASKMIND_URGENT_WINDOW`.
 
@@ -469,6 +471,20 @@ A API é uma interface opcional construída com FastAPI.
 
 Com a autenticação ligada, toda rota menos `/health` e `/ready` exige `Authorization: Bearer <token>` (`401`
 sem token ou com token inválido); requisições que alteram dados exigem o papel de escrita (`403` sem ele).
+
+**Organizações.** Com a autenticação ligada, todas as rotas abaixo (menos as sondas) também existem dentro de uma
+organização da TaskMind API: `/organizations/{uuid}/orders`, `/organizations/{uuid}/plan/commit` etc. Cada
+organização tem o próprio banco (`tenants/<uuid>.db`, ao lado de `TASKMIND_DB_PATH`), e o Logistics pergunta à
+TaskMind API (`TASKMIND_API_URL`, com o token do próprio usuário, que por isso precisa da audiência `taskmind-api`)
+qual é o papel do usuário. Quem não participa recebe `404`. Nas rotas sem organização continua valendo o papel de
+realm `logistics-operator`.
+
+| Papel na organização | Ler e simular | Cadastrar, cancelar e devolver pedidos | Entregadores, atribuir e confirmar planos | Saída e entrega |
+|---|---|---|---|---|
+| `OWNER`, `ADMIN`, `MANAGER` e administrador da plataforma | sim | sim | sim | sim |
+| `MEMBER` | sim | sim | não | não |
+| `COURIER` | sim | não | não | sim |
+| `VIEWER` | sim | não | não | não |
 
 | Endpoint | Função |
 |---|---|
@@ -511,7 +527,7 @@ Repetir a mesma chave devolve a resposta original; usá-la em outra operação o
 ## Limitações conhecidas
 
 - **Volume:** dependências ficam em JSON na tabela `orders`; concluir uma entrega percorre os pedidos em aberto. Antes de volumes comerciais, avaliar uma tabela `order_dependencies` indexada.
-- **Autorização:** há um único papel de escrita; ainda não há separação de dados por organização nem papéis por entregador.
+- **Organizações:** o papel vem da TaskMind API e fica em cache por 30 s; um membro removido ainda opera por até esse tempo. O papel `COURIER` registra saída e entrega de qualquer pedido da organização, não só dos atribuídos a ele (os entregadores do Logistics ainda não estão ligados a usuários).
 - **Várias empresas:** o SQLite atende desenvolvimento e demonstrações. A migração para PostgreSQL deve ser avaliada quando o modelo multi-tenant estiver definido.
 - **Heurística gulosa:** a distribuição não garante o ótimo global. Em determinados cenários, uma escolha local pode prejudicar uma atribuição posterior. O sistema sinaliza os casos de risco com `late=True`.
 - **Replanejamento:** um entregador ocioso só recebe novos pedidos depois de concluir a carga atual, conforme a simplificação adotada.

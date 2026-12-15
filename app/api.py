@@ -10,7 +10,8 @@ Contratos importantes:
 * ``POST /orders/{id}/start`` e ``/deliver`` -> saída e conclusão da entrega; confirmar o plano só atribui.
 
 Segurança (opcional, ``TASKMIND_AUTH_ISSUER``): token JWT em toda rota menos as sondas; alterar exige papel de
-escrita. Relógio (opcional, ``TASKMIND_SERVER_CLOCK=1``): atribuir, sair, entregar e confirmar o plano usam o
+escrita. Com ela, as mesmas rotas existem em ``/organizations/{uuid}/...``: banco próprio por organização e permissões
+pelo papel na organização (``app.tenancy``). Limite de requisições por cliente (``app.ratelimit``). Relógio (opcional, ``TASKMIND_SERVER_CLOCK=1``): atribuir, sair, entregar e confirmar o plano usam o
 relógio do servidor, e ``current_time`` no corpo é recusado.
 """
 
@@ -25,7 +26,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Any
 
-from app.auth import TokenVerifier, authorize
+from app.auth import PUBLIC_PATHS, TokenVerifier, authorize
 from app.config import Settings
 from app.domain.actor import current_actor
 from app.domain.exceptions import (
@@ -40,6 +41,7 @@ from app.domain.exceptions import (
     IdempotencyConflictError,
     InvalidTransitionError,
     MapUnavailableError,
+    MembershipUnavailableError,
     OrderBlockedError,
     TaskMindError,
     TooManyRequestsError,
@@ -48,18 +50,29 @@ from app.domain.exceptions import (
     UnknownDependencyError,
     UnknownLocationError,
     UnknownOrderError,
+    UnknownOrganizationError,
     ValidationError,
 )
 from app.domain.models import Courier, Graph, Order, OrderStatus, reject_unknown
 from app.domain.validation import ensure_finite_number, is_valid_unicode
-from app.integrations.taskmind import experimental_rank
+from app.integrations.taskmind import TaskMindClient, experimental_rank
 from app.logging_config import configure_logging
+from app.ratelimit import RateLimiter, retry_after
 from app.repositories.files import load_graph
 from app.repositories.orders import OrderRepository, ProcessResult
 from app.services.assignment import AssignmentPlan, assign_orders
 from app.services.prioritization import explain_rank, rank_orders
 from app.services.routing import shortest_path
 from app.services.simulation import SimulationRequest, simulate
+from app.tenancy import (
+    Memberships,
+    Permission,
+    TenantRepositories,
+    check,
+    current_repository,
+    current_role,
+    parse_organization,
+)
 
 MAX_PAGE = 1000  # registros por página nas listagens
 MAX_OFFSET = 1_000_000_000  # cabe com folga no inteiro do SQLite
@@ -78,6 +91,7 @@ _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (UnknownOrderError, 404),
     (UnknownCourierError, 404),
     (UnknownLocationError, 404),
+    (UnknownOrganizationError, 404),
     (DuplicateOrderError, 409),
     (DuplicateCourierError, 409),
     (AlreadyAssignedError, 409),
@@ -92,6 +106,7 @@ _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (TooManyRequestsError, 429),
     (DatabaseUnavailableError, 503),
     (MapUnavailableError, 503),
+    (MembershipUnavailableError, 503),
     (ValidationError, 422),
     (TaskMindError, 400),
 ]
@@ -153,7 +168,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
 
     :param clock: segundos desde 1970 (UTC); dá o "agora" das operações reais com ``TASKMIND_SERVER_CLOCK=1``
     """
-    from fastapi import Body, Depends, FastAPI, Header, Query, Request
+    from fastapi import APIRouter, Body, Depends, FastAPI, Header, Query, Request
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
     from starlette.background import BackgroundTask
@@ -165,11 +180,35 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
     window = settings.urgent_window_minutes
     docs = settings.docs_enabled  # documentação interativa só quando ligada (TASKMIND_DOCS_ENABLED=1)
     epoch = datetime.fromisoformat(settings.taskmind_api_epoch.replace("Z", "+00:00")).timestamp()
-    dependencies = []
+    tenants = TenantRepositories(settings.db_path, settings.retention_days)
+    limiter = (
+        RateLimiter(settings.rate_limit_capacity, settings.rate_limit_refill) if settings.rate_limit_capacity else None
+    )
+    verifier = None
+    memberships = None
     if settings.auth_enabled:
         verifier = TokenVerifier(settings.auth_issuer, settings.auth_jwks_url, settings.auth_audience)
+        memberships = Memberships(TaskMindClient(settings.taskmind_api_url, settings.taskmind_api_timeout, retries=1))
+    else:
+        log.warning("auth_disabled: a API REST aceita requisições sem token (defina TASKMIND_AUTH_ISSUER)")
 
-        async def require_token(request: Request) -> None:
+    def spend(key: str) -> None:
+        if limiter is not None:
+            wait = limiter.take(key)
+            if wait:
+                raise TooManyRequestsError(
+                    "limite de requisições excedido; tente de novo em instantes", retry_after(wait)
+                )
+
+    async def guard(request: Request) -> None:
+        """Autenticação (se ligada) e limite de requisições, em toda rota menos as sondas."""
+        if request.url.path in PUBLIC_PATHS:
+            return
+        ip = "ip:" + (request.client.host if request.client else "?")
+        if verifier is None:
+            spend(ip)
+            return
+        try:
             # a validação pode buscar as chaves do provedor (rede): fora do laço de eventos
             actor = await run_in_threadpool(
                 authorize,
@@ -179,13 +218,38 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
                 request.headers.get("authorization"),
                 settings.auth_write_role,
             )
-            current_actor.set(actor)  # a rota roda numa cópia deste contexto: a auditoria vê o autor
+        except UnauthorizedError:
+            spend(ip)  # tentativas com token inválido contam no balde do endereço
+            raise
+        spend(f"sub:{actor}")
+        current_actor.set(actor)  # a rota roda numa cópia deste contexto: a auditoria vê o autor
 
-        # com "from __future__ import annotations" a anotação é texto, e Request só existe neste escopo
-        require_token.__annotations__["request"] = Request
-        dependencies.append(Depends(require_token))
-    else:
-        log.warning("auth_disabled: a API REST aceita requisições sem token (defina TASKMIND_AUTH_ISSUER)")
+    async def enter_organization(request: Request) -> None:
+        """Rotas ``/organizations/{id}/...``: confere a participação na TaskMind API e escolhe o banco."""
+        assert memberships is not None  # as rotas por organização só existem com a autenticação ligada
+        organization = parse_organization(request.path_params["organization_id"])
+        token = request.headers["authorization"].strip().partition(" ")[2].strip()
+        role = await run_in_threadpool(memberships.role, current_actor.get() or "", token, organization)
+        current_role.set(role)
+        current_repository.set(await run_in_threadpool(tenants.get, organization))
+
+    # com "from __future__ import annotations" a anotação é texto, e Request só existe neste escopo
+    guard.__annotations__["request"] = Request
+    enter_organization.__annotations__["request"] = Request
+
+    def need(permission: Permission) -> list[Any]:
+        """Dependência da rota: a permissão, conferida pelo papel na organização (rotas sem organização: nada)."""
+
+        async def checked() -> None:
+            check(permission)
+
+        return [Depends(checked)]
+
+    def store() -> OrderRepository:
+        """Banco da requisição: o da organização, ou o padrão nas rotas sem organização."""
+        return current_repository.get() or repo
+
+    dependencies = [Depends(guard)]
     app = FastAPI(
         title="TaskMind Logistics",
         version="1.0.0",
@@ -223,7 +287,11 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
     @app.exception_handler(TaskMindError)
     async def _handle(_request: Any, exc: TaskMindError) -> Any:
         status = next(code for cls, code in _HTTP_STATUS if isinstance(exc, cls))
-        headers = {"Retry-After": "1"} if status == 429 else {"WWW-Authenticate": "Bearer"} if status == 401 else None
+        headers = None
+        if status == 429:
+            headers = {"Retry-After": str(getattr(exc, "retry_after", 1))}
+        elif status == 401:
+            headers = {"WWW-Authenticate": "Bearer"}
         body = {"error": type(exc).__name__, "message": str(exc)}
         return JSONResponse(status_code=status, content=body, headers=headers)
 
@@ -251,7 +319,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         graph()
         return {"status": "ready"}
 
-    @app.post("/orders", status_code=201)
+    router = APIRouter()
+
+    @router.post("/orders", status_code=201, dependencies=need(Permission.ORDER_WRITE))
     def create_order(body: dict = Body(...)) -> dict:
         order = Order.from_dict(body)
         if order.status is not OrderStatus.PENDING:  # os demais estados têm operações próprias, com regras
@@ -264,42 +334,42 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         require_location(order.destination)
         # Pedidos nunca são excluídos: exigir que as dependências já existam impede também ciclos. Sem isto, um único
         # pedido com dependência inexistente faria toda simulação seguinte ser recusada, sem como corrigir pela API.
-        missing = [(order.id, d) for d in order.dependencies if repo.get_order(d) is None]
+        missing = [(order.id, d) for d in order.dependencies if store().get_order(d) is None]
         if missing:
             raise UnknownDependencyError(missing)
-        repo.add_order(order)
+        store().add_order(order)
         return order.to_dict()
 
-    @app.get("/orders")
+    @router.get("/orders", dependencies=need(Permission.READ))
     def list_orders(
         status: OrderStatus | None = None,
         limit: int | None = Query(None, ge=1, le=MAX_PAGE),
         offset: int = Query(0, ge=0, le=MAX_OFFSET),
     ) -> list[dict]:
-        return [o.to_dict() for o in repo.list_orders(status, limit, offset)]
+        return [o.to_dict() for o in store().list_orders(status, limit, offset)]
 
-    @app.post("/couriers", status_code=201)
+    @router.post("/couriers", status_code=201, dependencies=need(Permission.DISPATCH))
     def create_courier(body: dict = Body(...)) -> dict:
         courier = Courier.from_dict(body)
         require_location(courier.location)
-        repo.add_courier(courier)
+        store().add_courier(courier)
         return courier.to_dict()  # o que foi validado e gravado, não o corpo recebido
 
-    @app.get("/couriers")
+    @router.get("/couriers", dependencies=need(Permission.READ))
     def list_couriers() -> list[dict]:
-        return [c.to_dict() for c in repo.list_couriers()]
+        return [c.to_dict() for c in store().list_couriers()]
 
-    @app.post("/couriers/{courier_id:path}/availability")
+    @router.post("/couriers/{courier_id:path}/availability", dependencies=need(Permission.DISPATCH))
     def courier_availability(courier_id: str, body: dict = Body(...)) -> dict:
         """Corpo: ``{"available_at": 120}`` (corrige quando fica livre) e/ou ``{"active": false}`` (afasta)."""
         if not body or not set(body) <= {"available_at", "active"} or None in body.values():
             raise ValidationError("informe 'available_at' e/ou 'active'")
-        courier, released = repo.update_courier(courier_id, **body)
+        courier, released = store().update_courier(courier_id, **body)
         return {**courier.to_dict(), "released": released}
 
-    @app.get("/rank")
+    @router.get("/rank", dependencies=need(Permission.READ))
     def rank(current_time: float) -> Any:
-        orders = repo.list_orders()
+        orders = store().list_orders()
         ranked = rank_orders(orders, current_time, window)
         body = [{"order": o.to_dict(), "why": explain_rank(o, current_time, window)} for o in ranked]
         if not settings.taskmind_api_enabled:
@@ -307,20 +377,20 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         # a comparação com a TaskMindAPI só vai para o log: roda depois da resposta, para não atrasá-la
         return JSONResponse(body, background=BackgroundTask(experimental_rank, orders, current_time, settings))
 
-    @app.get("/route")
+    @router.get("/route", dependencies=need(Permission.READ))
     def route(origin: str, destination: str) -> dict:
         r = shortest_path(graph(), origin, destination)
         return {"found": r.found, "path": list(r.path), "total_time": r.total_time}
 
-    @app.post("/plan")
+    @router.post("/plan", dependencies=need(Permission.READ))
     def plan(current_time: float) -> dict:
         """DRY-RUN: calcula a distribuição e devolve o plano, sem gravar nada."""
         # mesma regra do /plan/commit: a prévia não pode aceitar um instante que a confirmação recusaria
         now = ensure_finite_number(current_time, "current_time", minimum=0)
-        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), now, urgent_window=window)
+        p = assign_orders(store().list_orders(), store().list_couriers(), graph(), now, urgent_window=window)
         return {"dry_run": True, **_plan_body(p)}
 
-    @app.post("/plan/commit")
+    @router.post("/plan/commit", dependencies=need(Permission.DISPATCH))
     def plan_commit(body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Calcula e CONFIRMA o plano. Corpo: ``{"current_time": 100}``; cabeçalho ``Idempotency-Key`` obrigatório.
 
@@ -335,9 +405,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         def planner(orders: list[Order], couriers: list[Courier]) -> dict[str, Any]:
             return _plan_body(assign_orders(orders, couriers, roads, now, urgent_window=window))
 
-        return {"dry_run": False, **repo.commit_plan(planner, now, idempotency_key)}
+        return {"dry_run": False, **store().commit_plan(planner, now, idempotency_key)}
 
-    @app.post("/orders/{order_id:path}/assign")
+    @router.post("/orders/{order_id:path}/assign", dependencies=need(Permission.DISPATCH))
     def assign(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Cabeçalho obrigatório ``Idempotency-Key``; corpo: ``{"courier_id": "D01"}`` (``current_time`` opcional)."""
         if not idempotency_key:
@@ -346,68 +416,72 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         courier_id = body.get("courier_id")
         if not isinstance(courier_id, str) or not is_valid_unicode(courier_id):
             raise ValidationError("campo 'courier_id' é obrigatório")
-        r = repo.process_order(order_id, courier_id, idempotency_key, operation_time(body, required=False))
+        r = store().process_order(order_id, courier_id, idempotency_key, operation_time(body, required=False))
         return _result_body(r)
 
-    @app.post("/orders/{order_id:path}/start")
+    @router.post("/orders/{order_id:path}/start", dependencies=need(Permission.DELIVERY))
     def start(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Registra a saída. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 100}``."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "saída")
         now = operation_time(body, required=True)
-        return _result_body(repo.start_delivery(order_id, now, idempotency_key))
+        return _result_body(store().start_delivery(order_id, now, idempotency_key))
 
-    @app.post("/orders/{order_id:path}/deliver")
+    @router.post("/orders/{order_id:path}/deliver", dependencies=need(Permission.DELIVERY))
     def deliver(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
         """Confirma a entrega. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 120}``."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "entrega")
         now = operation_time(body, required=True)
-        r = repo.complete_delivery(order_id, now, idempotency_key)
+        r = store().complete_delivery(order_id, now, idempotency_key)
         return {**_result_body(r), "released": list(r.released)}
 
-    @app.get("/orders/{order_id:path}/history")
+    @router.get("/orders/{order_id:path}/history", dependencies=need(Permission.READ))
     def history(order_id: str) -> list[dict]:
         """Transições de status com instante do registro (UTC) e entregador responsável."""
-        return repo.order_history(order_id)
+        return store().order_history(order_id)
 
-    @app.get("/orders/{order_id:path}/times")
+    @router.get("/orders/{order_id:path}/times", dependencies=need(Permission.READ))
     def times(order_id: str) -> dict:
         """Horários operacionais (minutos): atribuição, chegada prevista, saída e entrega."""
-        return repo.delivery_times(order_id)
+        return store().delivery_times(order_id)
 
-    @app.get("/orders/{order_id:path}")  # depois das rotas mais específicas: o ID pode ter barras
+    @router.get(
+        "/orders/{order_id:path}", dependencies=need(Permission.READ)
+    )  # depois das rotas mais específicas: o ID pode ter barras
     def get_order(order_id: str) -> dict:
-        order = repo.get_order(order_id)
+        order = store().get_order(order_id)
         if order is None:
             raise UnknownOrderError(f"pedido {order_id!r} não existe")
         return order.to_dict()
 
-    @app.post("/orders/{order_id:path}/cancel")
+    @router.post("/orders/{order_id:path}/cancel", dependencies=need(Permission.ORDER_WRITE))
     def cancel(order_id: str) -> dict:
-        return repo.transition(order_id, OrderStatus.CANCELLED).to_dict()
+        return store().transition(order_id, OrderStatus.CANCELLED).to_dict()
 
-    @app.post("/orders/{order_id:path}/release")
+    @router.post("/orders/{order_id:path}/release", dependencies=need(Permission.ORDER_WRITE))
     def release(order_id: str) -> dict:
         """Devolve à fila um pedido atribuído que ainda não saiu."""
-        return repo.transition(order_id, OrderStatus.PENDING).to_dict()
+        return store().transition(order_id, OrderStatus.PENDING).to_dict()
 
-    @app.delete("/orders/{order_id:path}/dependencies/{dependency_id:path}")
+    @router.delete(
+        "/orders/{order_id:path}/dependencies/{dependency_id:path}", dependencies=need(Permission.ORDER_WRITE)
+    )
     def remove_dependency(order_id: str, dependency_id: str) -> dict:
         """Remove uma dependência de um pedido ainda não atribuído (ex.: a dependência foi cancelada)."""
-        return repo.remove_dependency(order_id, dependency_id).to_dict()
+        return store().remove_dependency(order_id, dependency_id).to_dict()
 
-    @app.get("/audit")
+    @router.get("/audit", dependencies=need(Permission.READ))
     def audit(
         order_id: str | None = None,
         limit: int | None = Query(None, ge=1, le=MAX_PAGE),
         offset: int = Query(0, ge=0, le=MAX_OFFSET),
     ) -> list[dict]:
-        return repo.audit_events(order_id, limit, offset)
+        return store().audit_events(order_id, limit, offset)
 
-    @app.post("/simulate")
+    @router.post("/simulate", dependencies=need(Permission.READ))
     def run_simulation(body: dict = Body(...)) -> dict:
         """Corpo: ``{"events": [...], "start_time": 0}``. A estrutura inteira é validada antes de simular."""
         req = SimulationRequest.from_dict(body)
@@ -415,7 +489,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         if not slots.acquire(blocking=False):
             raise TooManyRequestsError("há uma simulação em andamento; tente de novo em instantes")
         try:
-            result = simulate(repo.list_orders(), repo.list_couriers(), graph(), req.events, req.start_time, window)
+            result = simulate(
+                store().list_orders(), store().list_couriers(), graph(), req.events, req.start_time, window
+            )
         finally:
             slots.release()
         return {
@@ -425,4 +501,9 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
             "orders": {k: v.to_dict() for k, v in result.orders.items()},
         }
 
+    app.include_router(router)
+    if settings.auth_enabled:
+        app.include_router(
+            router, prefix="/organizations/{organization_id}", dependencies=[Depends(enter_organization)]
+        )
     return app

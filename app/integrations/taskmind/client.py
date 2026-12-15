@@ -159,6 +159,19 @@ class TaskMindClient:
         except (TaskMindApiUnavailableError, TaskMindApiResponseError):
             return False
 
+    def organization_role(self, organization_id: str, bearer: str) -> str | None:
+        """Papel do dono de ``bearer`` na organização (``GET /api/v1/organizations/{id}``, com o token dele).
+
+        :return: o papel, ou ``None`` para administrador da plataforma que não é membro
+        :raises TaskMindApiResponseError: 401 (token recusado), 404 (não existe ou não é membro), resposta inválida
+        :raises TaskMindApiUnavailableError: sem resposta ou 5xx
+        """
+        data = self._request("GET", f"/api/v1/organizations/{organization_id}", None, bearer=bearer)
+        role = data.get("role")
+        if role is not None and not isinstance(role, str):
+            raise TaskMindApiResponseError("organização: campo 'role' inválido", None, "")
+        return role
+
     def rank(self, request: RankRequest) -> RankResponse:
         """Ranking remoto de ``request``.
 
@@ -183,7 +196,12 @@ class TaskMindClient:
         return response
 
     def _request(
-        self, method: str, path: str, body: dict[str, Any] | None, authenticated: bool = False
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None,
+        authenticated: bool = False,
+        bearer: str | None = None,
     ) -> dict[str, Any]:
         payload = None if body is None else json.dumps(body).encode("utf-8")
         last: Exception | None = None
@@ -192,7 +210,9 @@ class TaskMindClient:
                 self._sleep(self.backoff * attempt)
                 log.warning("tentativa %d de %d para %s %s", attempt + 1, self.retries + 1, method, path)
             headers = {"Content-Type": "application/json", "Accept": "application/json"}
-            if authenticated and self.credentials is not None:
+            if bearer is not None:  # token de outra pessoa, repassado: nunca o da conta de serviço
+                headers["Authorization"] = "Bearer " + bearer
+            elif authenticated and self.credentials is not None:
                 headers["Authorization"] = "Bearer " + self.credentials.token()
             req = urllib.request.Request(self.base_url + path, data=payload, method=method, headers=headers)
             try:

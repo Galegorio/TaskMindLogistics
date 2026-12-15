@@ -107,7 +107,11 @@ class MapUnavailableError(TaskMindError):
 
 
 class TooManyRequestsError(TaskMindError):
-    """Operação cara já em andamento no limite de concorrência: o cliente deve tentar de novo em instantes."""
+    """Limite de requisições ou de concorrência atingido: o cliente deve tentar de novo em ``retry_after`` segundos."""
+
+    def __init__(self, message: str, retry_after: int = 1) -> None:
+        super().__init__(message)
+        self.retry_after = max(1, retry_after)
 
 
 class SchemaMigrationError(TaskMindError):
@@ -120,3 +124,11 @@ class UnauthorizedError(TaskMindError):
 
 class ForbiddenError(TaskMindError):
     """Token válido, mas sem permissão para a operação (HTTP 403)."""
+
+
+class UnknownOrganizationError(TaskMindError):
+    """Organização inexistente, ou de que o usuário não participa (HTTP 404: não revela qual dos dois)."""
+
+
+class MembershipUnavailableError(TaskMindError):
+    """A TaskMind API, que diz quem participa de cada organização, não respondeu (HTTP 503)."""

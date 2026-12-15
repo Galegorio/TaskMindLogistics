@@ -16,8 +16,10 @@ só em `127.0.0.1`.
 
 | Área | Controle |
 |---|---|
-| Autenticação | JWT emitido pelo Keycloak (realm `taskmind` da TaskMind API): assinatura conferida nas chaves do JWKS (só algoritmos assimétricos; `none` e HMAC recusados), emissor, audiência (`taskmind-logistics`), validade e `sub` obrigatórios. Falhas respondem `401` com `WWW-Authenticate: Bearer`, sem dizer qual verificação falhou. Só `/health` e `/ready` são públicos. |
-| Autorização | Ler exige token; alterar exige o papel de realm `logistics-operator` (`403`). |
+| Autenticação | JWT emitido pelo Keycloak (realm `taskmind` da TaskMind API): assinatura conferida nas chaves do JWKS (só algoritmos assimétricos; `none` e HMAC recusados), emissor, audiência (`taskmind-logistics`), validade e `sub` obrigatórios. Falhas respondem `401` com `WWW-Authenticate: Bearer`, sem dizer qual verificação falhou. Só `/health` e `/ready` são públicos. Um `kid` desconhecido busca as chaves no provedor no máximo uma vez por minuto. |
+| Autorização | Rotas sem organização: ler exige token; alterar exige o papel de realm `logistics-operator` (`403`). Rotas `/organizations/{uuid}/...`: permissão pelo papel do usuário na organização (OWNER, ADMIN, MANAGER, MEMBER, COURIER, VIEWER), consultado na TaskMind API com o token do próprio usuário (nunca com o da conta de serviço) e guardado por 30 s. Quem não participa recebe `404`; TaskMind API fora do ar, `503`. |
+| Organizações | Um arquivo SQLite por organização (`tenants/<uuid>.db`): pedidos, entregadores, chaves de idempotência, planos e auditoria de uma organização não estão no banco das outras. O nome do arquivo vem do UUID já validado. |
+| Limite de requisições | Balde de fichas por usuário (`sub`) ou, sem token, por endereço IP: 120 de rajada e 20/s (`TASKMIND_RATE_LIMIT_*`), `429` com `Retry-After`. Tokens inválidos gastam o balde do endereço. |
 | Auditoria | Cada registro guarda o autor (`sub` do token). Bancos antigos ganham a coluna sem perder dados. |
 | Relógio | Com `TASKMIND_SERVER_CLOCK=1`, operações reais usam o relógio do servidor e recusam `current_time` do cliente, que assim não consegue antedatar entregas. |
 | Entrada | Corpo limitado a 1 MiB, inclusive em envio *chunked* (`413`). Tamanho máximo de ids (100), títulos (200), locais (100), lista de dependências (100) e chave de idempotência (128). Números precisam ser finitos; as mensagens de erro não repetem o valor enviado. |
@@ -30,12 +32,15 @@ só em `127.0.0.1`.
 
 ## Limitações conhecidas
 
-1. Um único papel de escrita; sem separação de pedidos, entregadores e auditoria por organização.
-2. Sem limite de requisições por cliente, além do limite de simulações simultâneas: use o proxy reverso para isso.
-3. Autenticação e relógio do servidor são opcionais (desligados por padrão, para desenvolvimento local).
+1. Autenticação, organizações e relógio do servidor são opcionais (desligados por padrão, para desenvolvimento local).
+2. Um membro removido na TaskMind API ainda opera por até 30 s (cache do papel).
+3. O papel `COURIER` não está ligado a um entregador específico: registra saída e entrega de qualquer pedido da
+   organização.
+4. O limite de requisições é do processo (o Logistics roda num processo só, por causa do SQLite). Atrás de um proxy,
+   rode o Uvicorn com `--proxy-headers` e `--forwarded-allow-ips` para o IP ser o do cliente.
 
 ## Plano
 
-1. Papéis por função (gerente, entregador, leitura) e separação por organização, alinhados às organizações da TaskMind API.
-2. *Rate limiting* por `sub` na própria aplicação.
+1. Ligar cada entregador a um usuário, para o papel `COURIER` operar só os próprios pedidos.
+2. PostgreSQL no lugar do SQLite quando o volume pedir mais de um processo (limite de requisições compartilhado).
 3. Ligar autenticação e relógio do servidor por padrão quando o Keycloak fizer parte do ambiente de desenvolvimento.

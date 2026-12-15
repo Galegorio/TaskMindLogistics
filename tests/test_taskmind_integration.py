@@ -487,3 +487,24 @@ def test_experimental_rank_uses_the_credentials_from_the_settings(fake):
     )
     experimental_rank([make_order("A")], 0, settings)
     assert [r[1] for r in fake.requests] == ["/token", "/api/v1/prioritization/rank"]
+
+
+def test_organization_role_forwards_the_user_token_not_the_service_one(fake):
+    org = "00000000-0000-0000-0000-000000000001"
+    fake.responses = [(200, {"id": org, "role": "COURIER"}), (200, {"id": org, "role": None}), (200, {"role": 7})]
+    creds = ClientCredentials(fake.url + "/token", "c", "s", timeout=2)
+    client = _client(fake, credentials=creds)
+    assert client.organization_role(org, "tok-usuario") == "COURIER"
+    assert fake.requests[0][:2] == ("GET", f"/api/v1/organizations/{org}")
+    assert fake.headers[0]["Authorization"] == "Bearer tok-usuario"
+    assert client.organization_role(org, "t") is None  # administrador da plataforma
+    with pytest.raises(TaskMindApiResponseError):
+        client.organization_role(org, "t")
+    assert all(r[1] != "/token" for r in fake.requests)  # a conta de serviço nunca entrou
+
+
+def test_organization_role_404_is_a_response_error(fake):
+    fake.responses = [(404, {"code": "ORGANIZATION_NOT_FOUND"})]
+    with pytest.raises(TaskMindApiResponseError) as exc:
+        _client(fake).organization_role("x", "t")
+    assert exc.value.status == 404
