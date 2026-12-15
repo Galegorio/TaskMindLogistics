@@ -18,6 +18,7 @@ só em `127.0.0.1`.
 |---|---|
 | Autenticação | JWT emitido pelo Keycloak (realm `taskmind` da TaskMind API): assinatura conferida nas chaves do JWKS (só algoritmos assimétricos; `none` e HMAC recusados), emissor, audiência (`taskmind-logistics`), validade e `sub` obrigatórios. Falhas respondem `401` com `WWW-Authenticate: Bearer`, sem dizer qual verificação falhou. Só `/health` e `/ready` são públicos. Um `kid` desconhecido busca as chaves no provedor no máximo uma vez por minuto. |
 | Autorização | Rotas sem organização: ler exige token; alterar exige o papel de realm `logistics-operator` (`403`). Rotas `/organizations/{uuid}/...`: permissão pelo papel do usuário na organização (OWNER, ADMIN, MANAGER, MEMBER, COURIER, VIEWER), consultado na TaskMind API com o token do próprio usuário (nunca com o da conta de serviço) e guardado por 30 s. Quem não participa recebe `404`; TaskMind API fora do ar, `503`. |
+| Entregadores | Com o papel `COURIER`, saída e entrega exigem que o pedido esteja com o entregador ligado ao usuário (`PUT /couriers/{id}/user`), conferido na mesma transação da operação (uma reatribuição no meio não passa) e antes de devolver a resposta guardada de uma chave de idempotência. |
 | Organizações | Um arquivo SQLite por organização (`tenants/<uuid>.db`): pedidos, entregadores, chaves de idempotência, planos e auditoria de uma organização não estão no banco das outras. O nome do arquivo vem do UUID já validado. |
 | Limite de requisições | Balde de fichas por usuário (`sub`) ou, sem token, por endereço IP: 120 de rajada e 20/s (`TASKMIND_RATE_LIMIT_*`), `429` com `Retry-After`. Tokens inválidos gastam o balde do endereço. |
 | Auditoria | Cada registro guarda o autor (`sub` do token). Bancos antigos ganham a coluna sem perder dados. |
@@ -34,13 +35,11 @@ só em `127.0.0.1`.
 
 1. Autenticação, organizações e relógio do servidor são opcionais (desligados por padrão, para desenvolvimento local).
 2. Um membro removido na TaskMind API ainda opera por até 30 s (cache do papel).
-3. O papel `COURIER` não está ligado a um entregador específico: registra saída e entrega de qualquer pedido da
-   organização.
+3. O papel `COURIER` lê todos os pedidos da organização; só a saída e a entrega são restritas aos do entregador dele.
 4. O limite de requisições é do processo (o Logistics roda num processo só, por causa do SQLite). Atrás de um proxy,
    rode o Uvicorn com `--proxy-headers` e `--forwarded-allow-ips` para o IP ser o do cliente.
 
 ## Plano
 
-1. Ligar cada entregador a um usuário, para o papel `COURIER` operar só os próprios pedidos.
-2. PostgreSQL no lugar do SQLite quando o volume pedir mais de um processo (limite de requisições compartilhado).
-3. Ligar autenticação e relógio do servidor por padrão quando o Keycloak fizer parte do ambiente de desenvolvimento.
+1. PostgreSQL no lugar do SQLite quando o volume pedir mais de um processo (limite de requisições compartilhado).
+2. Ligar autenticação e relógio do servidor por padrão quando o Keycloak fizer parte do ambiente de desenvolvimento.

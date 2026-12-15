@@ -139,6 +139,8 @@ def test_roles_decide_what_each_member_can_do(api):
     assert post("/plan/commit", "carla", json={"current_time": 0}, headers=key) == 403  # COURIER não distribui
     assert post("/plan/commit", "root", json={"current_time": 0}, headers=key) == 200  # administrador da plataforma
     assert post("/orders/P1/start", "mario", json={"current_time": 1}, headers={"Idempotency-Key": "s"}) == 403
+    assert post("/orders/P1/start", "carla", json={"current_time": 1}, headers={"Idempotency-Key": "s"}) == 403
+    assert api.put(base + "/couriers/D1/user", json={"subject": "carla"}, headers=as_("gil")).status_code == 200
     assert post("/orders/P1/start", "carla", json={"current_time": 1}, headers={"Idempotency-Key": "s"}) == 200
     assert post("/orders/P1/deliver", "carla", json={"current_time": 5}, headers={"Idempotency-Key": "d"}) == 200
     assert post("/simulate", "vera", json={"events": [], "start_time": 0}) == 200  # simular não grava
@@ -294,3 +296,50 @@ def test_unknown_key_id_refreshes_the_provider_keys_at_most_once_a_minute():
         verifier.verify(forged)
     assert jwks.refreshes == 2
     assert verifier.verify(token(headers={"kid": "k1"})["Authorization"].split()[1])["sub"] == "ana"
+
+
+# ---------- entregador ligado a usuário ----------
+
+
+def test_courier_role_acts_only_on_orders_of_its_own_courier(api):
+    base = org(ACME)
+    _FakeApi.roles[("davi", ACME)] = "COURIER"
+    api.post(base + "/orders", json=ORDER, headers=as_("gil"))
+    for courier in ("D1", "D2"):
+        api.post(base + "/couriers", json={**COURIER, "id": courier}, headers=as_("gil"))
+    api.put(base + "/couriers/D1/user", json={"subject": "carla"}, headers=as_("gil"))
+    api.put(base + "/couriers/D2/user", json={"subject": "davi"}, headers=as_("gil"))
+    key = {"Idempotency-Key": "a"}
+    api.post(base + "/orders/P1/assign", json={"courier_id": "D1", "current_time": 0}, headers={**as_("gil"), **key})
+
+    def start(sub, k):
+        return api.post(base + "/orders/P1/start", json={"current_time": 1}, headers={**as_(sub), "Idempotency-Key": k})
+
+    r = start("davi", "s1")
+    assert r.status_code == 403 and "entregador ligado" in r.json()["message"]
+    assert start("davi", "s1").status_code == 403  # nem repetindo a chave
+    assert start("carla", "s2").status_code == 200
+    assert start("davi", "s2").status_code == 403  # a resposta guardada também não sai para outro
+    assert start("gil", "s2").json()["replayed"] is True  # MANAGER não precisa estar ligado
+    deliver = {**as_("davi"), "Idempotency-Key": "d"}
+    assert api.post(base + "/orders/P1/deliver", json={"current_time": 5}, headers=deliver).status_code == 403
+
+
+def test_courier_user_link_endpoints(api):
+    base = org(ACME)
+    api.post(base + "/couriers", json=COURIER, headers=as_("gil"))
+    api.post(base + "/couriers", json={**COURIER, "id": "D2"}, headers=as_("gil"))
+    assert api.get(base + "/couriers/D1/user", headers=as_("vera")).json() == {"courier_id": "D1", "subject": None}
+    assert api.put(base + "/couriers/D1/user", json={"subject": "carla"}, headers=as_("mario")).status_code == 403
+    assert api.put(base + "/couriers/D1/user", json={"subject": "carla"}, headers=as_("gil")).status_code == 200
+    assert api.get(base + "/couriers/D1/user", headers=as_("vera")).json()["subject"] == "carla"
+    r = api.put(base + "/couriers/D2/user", json={"subject": "carla"}, headers=as_("gil"))
+    assert r.status_code == 409  # um usuário, um entregador
+    for bad in ({}, {"subject": ""}, {"subject": "x" * 256}, {"subject": 1}, {"subject": "a", "extra": 1}):
+        assert api.put(base + "/couriers/D1/user", json=bad, headers=as_("gil")).status_code == 422
+    assert api.put(base + "/couriers/NOPE/user", json={"subject": "z"}, headers=as_("gil")).status_code == 404
+    assert api.get(base + "/couriers/NOPE/user", headers=as_("gil")).status_code == 404
+    assert api.delete(base + "/couriers/D1/user", headers=as_("gil")).json() == {"courier_id": "D1", "subject": None}
+    assert api.delete(base + "/couriers/D1/user", headers=as_("gil")).status_code == 404
+    events = [e["event"] for e in api.get(base + "/audit", headers=as_("gil")).json()]
+    assert events.count("COURIER_USER_LINKED") == 1 and events.count("COURIER_USER_UNLINKED") == 1

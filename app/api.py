@@ -245,6 +245,10 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
 
         return [Depends(checked)]
 
+    def acting_courier() -> str | None:
+        """Com o papel COURIER, o usuário que age: saída e entrega só dos pedidos do entregador ligado a ele."""
+        return current_actor.get() if current_role.get() == "COURIER" else None
+
     def store() -> OrderRepository:
         """Banco da requisição: o da organização, ou o padrão nas rotas sem organização."""
         return current_repository.get() or repo
@@ -367,6 +371,28 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
         courier, released = store().update_courier(courier_id, **body)
         return {**courier.to_dict(), "released": released}
 
+    @router.put("/couriers/{courier_id:path}/user", dependencies=need(Permission.DISPATCH))
+    def link_courier_user(courier_id: str, body: dict = Body(...)) -> dict:
+        """Liga o entregador a um usuário: corpo ``{"subject": "<sub do token>"}``."""
+        reject_unknown(body, ("subject",), "usuário do entregador")
+        subject = body.get("subject")
+        if not isinstance(subject, str) or not subject.strip() or len(subject) > 255 or not is_valid_unicode(subject):
+            raise ValidationError("campo 'subject' é obrigatório (até 255 caracteres)")
+        store().link_courier_user(courier_id, subject)
+        return {"courier_id": courier_id, "subject": subject}
+
+    @router.get("/couriers/{courier_id:path}/user", dependencies=need(Permission.READ))
+    def get_courier_user(courier_id: str) -> dict:
+        if store().get_courier(courier_id) is None:
+            raise UnknownCourierError(f"entregador {courier_id!r} não existe")
+        return {"courier_id": courier_id, "subject": store().courier_user(courier_id)}
+
+    @router.delete("/couriers/{courier_id:path}/user", dependencies=need(Permission.DISPATCH))
+    def unlink_courier_user(courier_id: str) -> dict:
+        if not store().unlink_courier_user(courier_id):
+            raise UnknownCourierError(f"entregador {courier_id!r} não tem usuário ligado")
+        return {"courier_id": courier_id, "subject": None}
+
     @router.get("/rank", dependencies=need(Permission.READ))
     def rank(current_time: float) -> Any:
         orders = store().list_orders()
@@ -426,7 +452,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "saída")
         now = operation_time(body, required=True)
-        return _result_body(store().start_delivery(order_id, now, idempotency_key))
+        return _result_body(store().start_delivery(order_id, now, idempotency_key, acting_courier()))
 
     @router.post("/orders/{order_id:path}/deliver", dependencies=need(Permission.DELIVERY))
     def deliver(order_id: str, body: dict = Body(...), idempotency_key: str | None = Header(None)) -> dict:
@@ -435,7 +461,7 @@ def create_app(settings: Settings | None = None, clock: Callable[[], float] = ti
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "entrega")
         now = operation_time(body, required=True)
-        r = store().complete_delivery(order_id, now, idempotency_key)
+        r = store().complete_delivery(order_id, now, idempotency_key, acting_courier())
         return {**_result_body(r), "released": list(r.released)}
 
     @router.get("/orders/{order_id:path}/history", dependencies=need(Permission.READ))

@@ -35,6 +35,7 @@ from app.domain.exceptions import (
     DatabaseUnavailableError,
     DuplicateCourierError,
     DuplicateOrderError,
+    ForbiddenError,
     IdempotencyConflictError,
     InvalidTransitionError,
     OrderBlockedError,
@@ -77,6 +78,11 @@ CREATE TABLE IF NOT EXISTS couriers (
     capacity NUMERIC NOT NULL CHECK (capacity > 0),
     available_at NUMERIC NOT NULL,
     active INTEGER NOT NULL CHECK (active IN (0,1))
+);
+-- usuário (sub do token) de cada entregador: com o papel COURIER, só ele registra saída e entrega dos pedidos dele
+CREATE TABLE IF NOT EXISTS courier_users (
+    courier_id TEXT PRIMARY KEY REFERENCES couriers(id),
+    subject TEXT NOT NULL UNIQUE
 );
 CREATE TABLE IF NOT EXISTS assignments (
     order_id TEXT PRIMARY KEY REFERENCES orders(id),
@@ -460,6 +466,59 @@ class OrderRepository:
             self._audit(conn, "COURIER_UPDATED", courier_id=courier_id, details=changes)
             return after, released
 
+    def link_courier_user(self, courier_id: str, subject: str) -> None:
+        """Liga o entregador ao usuário ``subject`` (``sub`` do token), substituindo o anterior.
+
+        :raises UnknownCourierError: entregador inexistente
+        :raises DuplicateCourierError: o usuário já está ligado a outro entregador
+        """
+        with self._write_txn() as conn:
+            if self._find_courier(conn, courier_id) is None:
+                raise UnknownCourierError(f"entregador {courier_id!r} não existe")
+            row = conn.execute("SELECT subject FROM courier_users WHERE courier_id=?", (courier_id,)).fetchone()
+            try:
+                conn.execute(
+                    "INSERT INTO courier_users(courier_id, subject) VALUES (?,?) "
+                    "ON CONFLICT(courier_id) DO UPDATE SET subject=excluded.subject",
+                    (courier_id, subject),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise DuplicateCourierError("esse usuário já está ligado a outro entregador") from exc
+            before = row["subject"] if row else None
+            self._audit(conn, "COURIER_USER_LINKED", courier_id=courier_id, details={"from": before, "to": subject})
+
+    def unlink_courier_user(self, courier_id: str) -> bool:
+        """Desfaz a ligação; ``False`` se não havia."""
+        with self._write_txn() as conn:
+            removed = conn.execute("DELETE FROM courier_users WHERE courier_id=?", (courier_id,)).rowcount > 0
+            if removed:
+                self._audit(conn, "COURIER_USER_UNLINKED", courier_id=courier_id)
+            return removed
+
+    def courier_user(self, courier_id: str) -> str | None:
+        """Usuário ligado ao entregador, se houver."""
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT subject FROM courier_users WHERE courier_id=?", (courier_id,)).fetchone()
+            return row["subject"] if row else None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _require_own_order(conn: sqlite3.Connection, order_id: str, acting_user: str | None) -> None:
+        """Com ``acting_user`` (papel COURIER): o pedido precisa estar com o entregador ligado a esse usuário.
+
+        Na mesma transação da operação: uma reatribuição no meio não deixa outro entregador agir pelo pedido.
+        """
+        if acting_user is None:
+            return
+        row = conn.execute(
+            "SELECT 1 FROM orders o JOIN courier_users u ON u.courier_id = o.assigned_to WHERE o.id=? AND u.subject=?",
+            (order_id, acting_user),
+        ).fetchone()
+        if row is None:
+            raise ForbiddenError(f"o pedido {order_id!r} não está com o entregador ligado ao seu usuário")
+
     def get_order(self, order_id: str) -> Order | None:
         """Pedido por ID ou None."""
         conn = self._connect()
@@ -706,11 +765,17 @@ class OrderRepository:
         )
         self._purge_expired(conn)
 
-    def start_delivery(self, order_id: str, current_time: float, idempotency_key: str) -> ProcessResult:
-        """Registra a saída (``assigned -> in_transit``) no minuto ``current_time``. Idempotente."""
+    def start_delivery(
+        self, order_id: str, current_time: float, idempotency_key: str, acting_user: str | None = None
+    ) -> ProcessResult:
+        """Registra a saída (``assigned -> in_transit``) no minuto ``current_time``. Idempotente.
+
+        :param acting_user: com o papel COURIER, o usuário que age (o pedido precisa ser do entregador dele)
+        """
         now = float(ensure_finite_number(current_time, "current_time", minimum=0))
 
         def operation(conn: sqlite3.Connection) -> ProcessResult:
+            self._require_own_order(conn, order_id, acting_user)
             request = {"order_id": order_id, "status": OrderStatus.IN_TRANSIT.value, "current_time": now}
             if (saved := self._replay(conn, "ORDER_START", idempotency_key, request)) is not None:
                 return saved
@@ -732,7 +797,9 @@ class OrderRepository:
 
         return self._idempotent("ORDER_START", order_id, None, idempotency_key, operation)
 
-    def complete_delivery(self, order_id: str, current_time: float, idempotency_key: str) -> ProcessResult:
+    def complete_delivery(
+        self, order_id: str, current_time: float, idempotency_key: str, acting_user: str | None = None
+    ) -> ProcessResult:
         """Confirma a entrega (``in_transit -> delivered``) no minuto ``current_time``. Idempotente.
 
         Na mesma transação: a carga do entregador é liberada, ele passa a estar no destino e os pedidos que só
@@ -741,6 +808,7 @@ class OrderRepository:
         now = float(ensure_finite_number(current_time, "current_time", minimum=0))
 
         def operation(conn: sqlite3.Connection) -> ProcessResult:
+            self._require_own_order(conn, order_id, acting_user)
             request = {"order_id": order_id, "status": OrderStatus.DELIVERED.value, "current_time": now}
             if (saved := self._replay(conn, "ORDER_DELIVERY", idempotency_key, request)) is not None:
                 return saved

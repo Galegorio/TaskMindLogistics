@@ -483,7 +483,7 @@ realm `logistics-operator`.
 |---|---|---|---|---|
 | `OWNER`, `ADMIN`, `MANAGER` e administrador da plataforma | sim | sim | sim | sim |
 | `MEMBER` | sim | sim | não | não |
-| `COURIER` | sim | não | não | sim |
+| `COURIER` | sim | não | não | só dos pedidos do entregador ligado ao seu usuário |
 | `VIEWER` | sim | não | não | não |
 
 | Endpoint | Função |
@@ -494,6 +494,7 @@ realm `logistics-operator`.
 | `POST /orders/{id}/release` | Devolve à fila um pedido atribuído que ainda não saiu. |
 | `DELETE /orders/{id}/dependencies/{dependência}` | Remove uma dependência antes da atribuição. Uma dependência cancelada bloqueia o pedido até ser removida. |
 | `GET /orders`, `GET /orders/{id}`, `GET /couriers` | Consultam pedidos e entregadores. `GET /orders` aceita `status`, `limit` (até 1000) e `offset`; sem eles, devolve tudo. |
+| `PUT /couriers/{id}/user`, `GET`, `DELETE` | Liga o entregador a um usuário (`{"subject": "<sub do token>"}`), consulta e desfaz a ligação. Um usuário fica ligado a um entregador só (`409`). |
 | `GET /audit` | Trilha de auditoria, com o autor (`actor`, o `sub` do token) de cada mudança. Aceita `order_id`, `limit` e `offset`. |
 | `POST /couriers/{id}/availability` | `{"available_at": 120}` corrige quando o entregador fica livre (ex.: entrega concluída com horário errado). `{"active": false}` o afasta e devolve à fila os pedidos que ainda não saíram, listados em `released`. |
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
@@ -527,7 +528,7 @@ Repetir a mesma chave devolve a resposta original; usá-la em outra operação o
 ## Limitações conhecidas
 
 - **Volume:** dependências ficam em JSON na tabela `orders`; concluir uma entrega percorre os pedidos em aberto. Antes de volumes comerciais, avaliar uma tabela `order_dependencies` indexada.
-- **Organizações:** o papel vem da TaskMind API e fica em cache por 30 s; um membro removido ainda opera por até esse tempo. O papel `COURIER` registra saída e entrega de qualquer pedido da organização, não só dos atribuídos a ele (os entregadores do Logistics ainda não estão ligados a usuários).
+- **Organizações:** o papel vem da TaskMind API e fica em cache por 30 s; um membro removido ainda opera por até esse tempo. Com o papel `COURIER`, saída e entrega só valem para pedidos do entregador ligado ao usuário (`PUT /couriers/{id}/user`); a leitura continua aberta a toda a organização.
 - **Várias empresas:** o SQLite atende desenvolvimento e demonstrações. A migração para PostgreSQL deve ser avaliada quando o modelo multi-tenant estiver definido.
 - **Heurística gulosa:** a distribuição não garante o ótimo global. Em determinados cenários, uma escolha local pode prejudicar uma atribuição posterior. O sistema sinaliza os casos de risco com `late=True`.
 - **Replanejamento:** um entregador ocioso só recebe novos pedidos depois de concluir a carga atual, conforme a simplificação adotada.
