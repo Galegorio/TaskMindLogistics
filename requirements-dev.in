@@ -1,0 +1,9 @@
+# Ferramentas de desenvolvimento (edite aqui). Lock: requirements-dev.txt; para regerá-lo:
+#   uv pip compile requirements-dev.in --universal --python-version 3.10 --generate-hashes -o requirements-dev.txt
+-r requirements.in
+# as versões de produção ficam iguais às do lock de produção
+-c requirements.txt
+ruff==0.17.6
+mypy==2.4.1
+coverage>=7.5
+pip-audit==2.10.1   # vulnerabilidades conhecidas nas dependências (CI)

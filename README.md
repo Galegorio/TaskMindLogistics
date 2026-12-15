@@ -96,7 +96,9 @@ TaskMindLogistics/
 ├── tests/                      # Testes unitários e de integração
 ├── .github/workflows/          # Integração contínua
 ├── pytest.ini
-├── requirements.txt
+├── requirements.in            # Dependências diretas (editadas à mão)
+├── requirements.txt           # Lock gerado: versões exatas com hashes
+├── requirements-dev.in
 ├── requirements-dev.txt
 ├── pyproject.toml
 └── README.md
@@ -304,6 +306,17 @@ coverage report
 
 A integração contínua executa Ruff (lint e formatação), mypy e pytest; qualquer falha reprova o pipeline. As versões do Ruff e do mypy são fixas em `requirements-dev.txt`, para o resultado local ser o mesmo do CI.
 
+### Dependências travadas
+
+Os `requirements*.txt` são gerados e trazem a versão exata e o hash de cada pacote, inclusive os indiretos; o CI instala com `--require-hashes`, então um pacote adulterado no índice não é aceito. Para mudar uma dependência, edite o `.in` correspondente e regenere (o comando está no cabeçalho do arquivo):
+
+```bash
+uv pip compile --universal --python-version 3.10 --generate-hashes requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.10 --generate-hashes requirements-dev.in -o requirements-dev.txt
+```
+
+O CI roda `pip-audit` sobre o lock a cada push; o workflow **Segurança** roda Gitleaks no histórico e CodeQL a cada push e toda segunda-feira.
+
 ---
 
 ## Benchmarks
@@ -427,7 +440,7 @@ As variáveis de ambiente são lidas em `app/config.py` e validadas durante a in
 | `TASKMIND_LOG_JSON` | `1` | Ativa ou desativa logs JSON. Aceita `1/0`, `true/false`, `yes/no` e `on/off`. |
 | `TASKMIND_DB_PATH` | `taskmind.db` | Caminho do arquivo SQLite. Não aceita `:memory:`. |
 | `TASKMIND_DATA_DIR` | `data/` | Diretório com os arquivos `orders.json`, `couriers.json` e `map.json`. |
-| `TASKMIND_RETENTION_DAYS` | `90` | Dias até apagar chaves de idempotência e registros de tentativas repetidas ou recusadas. `0` guarda tudo. O histórico de status nunca é apagado. |
+| `TASKMIND_RETENTION_DAYS` | `90` | Dias até apagar chaves de idempotência, planos de distribuição gravados (que só servem para repetir a resposta da chave) e registros de tentativas repetidas ou recusadas. `0` guarda tudo. O histórico de status e as atribuições nunca são apagados. |
 | `TASKMIND_API_ENABLED` | `0` | Compara o ranking local com o da TaskMindAPI (o resultado usado é sempre o local). |
 | `TASKMIND_API_URL` | `http://localhost:8080` | Endereço da TaskMindAPI. |
 | `TASKMIND_API_TIMEOUT` | `5` | Tempo limite por chamada, em segundos. |

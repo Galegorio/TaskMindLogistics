@@ -275,14 +275,17 @@ class OrderRepository:
             raise
 
     def _purge_expired(self, conn: sqlite3.Connection) -> None:
-        """Apaga, no máximo uma vez por dia, chaves e registros de repetição/recusa além da retenção.
+        """Apaga, no máximo uma vez por dia, chaves, planos e registros de repetição/recusa além da retenção.
 
-        Cadastros e mudanças de status nunca são apagados: são o histórico dos pedidos. ``retention_days=0`` desliga.
+        Um plano gravado só serve para repetir a resposta da sua chave de idempotência; as atribuições que ele fez
+        ficam nos pedidos e no histórico. Cadastros e mudanças de status nunca são apagados: são o histórico dos
+        pedidos. ``retention_days=0`` desliga.
         """
         if self._retention_days <= 0 or time.monotonic() < self._next_purge:
             return
         limit = (f"-{self._retention_days} days",)
         conn.execute("DELETE FROM idempotency_keys WHERE created_at < datetime('now', ?)", limit)
+        conn.execute("DELETE FROM delivery_plans WHERE created_at < datetime('now', ?)", limit)
         conn.execute(
             "DELETE FROM audit_log WHERE at < datetime('now', ?) "
             "AND (event LIKE '%\\_REPLAYED' ESCAPE '\\' OR event LIKE '%\\_REJECTED' ESCAPE '\\')",

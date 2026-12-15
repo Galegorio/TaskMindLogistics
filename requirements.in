@@ -1,0 +1,8 @@
+# Faixas aceitas (edite aqui). O lock com versões e hashes é o requirements.txt; para regerá-lo:
+#   uv pip compile requirements.in --universal --python-version 3.10 --generate-hashes -o requirements.txt
+# Núcleo: apenas biblioteca padrão do Python 3.10+
+pytest>=8.0
+# Opcional (API REST)
+fastapi>=0.110
+uvicorn>=0.29
+httpx>=0.27   # necessário para o TestClient nos testes da API

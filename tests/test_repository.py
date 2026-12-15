@@ -449,6 +449,7 @@ def _age(repo, days):
     conn = sqlite3.connect(repo._path)
     conn.execute("UPDATE idempotency_keys SET created_at=datetime('now', ?)", (f"-{days} days",))
     conn.execute("UPDATE audit_log SET at=datetime('now', ?)", (f"-{days} days",))
+    conn.execute("UPDATE delivery_plans SET created_at=datetime('now', ?)", (f"-{days} days",))
     conn.commit()
     conn.close()
 
@@ -468,6 +469,20 @@ def test_expired_keys_and_attempts_are_purged_but_history_is_kept(repo, retentio
     assert keys == ({"old", "new"} if kept else {"new"})
     assert bool(events(repo, "ORDER_ASSIGN_REPLAYED")) is kept and bool(events(repo, "ORDER_ASSIGN_REJECTED")) is kept
     assert repo.order_history("P1") == history and len(history) == 2
+
+
+@pytest.mark.parametrize("retention, kept", [(30, False), (0, True), (60, True)])
+def test_expired_plans_are_purged_but_assignments_are_kept(repo, retention, kept):
+    seed(repo)
+    repo.add_order(make_order("P2"))
+    first = repo.commit_plan(planner(("P1", "D1")), 0, "plan-old")
+    _age(repo, 40)
+    history = repo.order_history("P1")
+    second = OrderRepository(repo._path, retention).commit_plan(planner(("P2", "D2")), 0, "plan-new")
+    keys = {r[0] for r in raw(repo, "SELECT idempotency_key FROM delivery_plans")}
+    assert keys == ({"plan-old", "plan-new"} if kept else {"plan-new"})
+    assert second["plan_id"] > first["plan_id"]  # AUTOINCREMENT: um id apagado não volta
+    assert repo.order_history("P1") == history and history
 
 
 def test_database_without_key_dates_is_migrated(tmp_path):
