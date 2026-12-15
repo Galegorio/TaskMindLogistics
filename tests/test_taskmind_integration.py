@@ -6,6 +6,7 @@ import http.client
 import json
 import re
 import threading
+import urllib.parse
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -22,6 +23,7 @@ from app.integrations.taskmind import (
     compare,
     experimental_rank,
 )
+from app.integrations.taskmind.client import ClientCredentials
 from app.integrations.taskmind.mapper import build_rank_request, ranked_orders, to_instant
 from app.integrations.taskmind.models import MAX_ID_LENGTH, MAX_RANK_TASKS, RankRequest, RankTask
 from app.services.prioritization import rank_orders
@@ -44,6 +46,7 @@ class _Fake:
     def __init__(self) -> None:
         self.responses: list[tuple[int, object]] = []
         self.requests: list[tuple[str, str, object]] = []
+        self.headers: list[dict[str, str]] = []
 
     def next(self) -> tuple[int, object]:
         return self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
@@ -56,8 +59,13 @@ def fake():
     class Handler(BaseHTTPRequestHandler):
         def _reply(self):
             length = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(length)) if length else None
+            raw_body = self.rfile.read(length) if length else b""
+            if self.headers.get("Content-Type") == "application/x-www-form-urlencoded":
+                body = dict(urllib.parse.parse_qsl(raw_body.decode()))
+            else:
+                body = json.loads(raw_body) if raw_body else None
             state.requests.append((self.command, self.path, body))
+            state.headers.append(dict(self.headers))
             status, payload = state.next()
             raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(status)
@@ -411,3 +419,71 @@ def test_comparison_does_not_retry(monkeypatch):
     monkeypatch.setattr("app.integrations.taskmind.client._urlopen", hang)
     settings = Settings.from_env({"TASKMIND_API_ENABLED": "1"})
     assert experimental_rank(_orders(), 0, settings)[1] is None and len(calls) == 1
+
+
+# ---------- autenticação (client credentials, /api/v1) ----------
+
+
+def _token(value="tok-1", expires_in=300):
+    return 200, {"access_token": value, "token_type": "Bearer", "expires_in": expires_in}
+
+
+def test_with_credentials_rank_goes_to_v1_with_a_cached_bearer_token(fake):
+    fake.responses = [_token(), (200, _answer(["A"])), (200, _answer(["A"]))]
+    creds = ClientCredentials(fake.url + "/token", "taskmind-logistics", "s3cr3t", timeout=2)
+    client = _client(fake, credentials=creds)
+    req = build_rank_request([make_order("A")], 0, 30, EPOCH)
+    assert client.rank(req).ranked == ("A",)
+    assert client.rank(req).ranked == ("A",)
+    assert [r[1] for r in fake.requests] == ["/token", "/api/v1/prioritization/rank", "/api/v1/prioritization/rank"]
+    assert fake.requests[0][2] == {
+        "grant_type": "client_credentials",
+        "client_id": "taskmind-logistics",
+        "client_secret": "s3cr3t",
+    }
+    assert fake.headers[1]["Authorization"] == fake.headers[2]["Authorization"] == "Bearer tok-1"
+    assert "s3cr3t" not in repr(creds)
+
+
+def test_expired_token_is_renewed_and_a_401_drops_the_cache(fake):
+    now = [0.0]
+    fake.responses = [_token("t1", 60), (200, _answer(["A"])), _token("t2"), (401, {"code": "UNAUTHENTICATED"})]
+    creds = ClientCredentials(fake.url + "/token", "c", "s", timeout=2, clock=lambda: now[0])
+    client = _client(fake, credentials=creds, retries=0)
+    req = build_rank_request([make_order("A")], 0, 30, EPOCH)
+    client.rank(req)
+    now[0] = 31.0  # 60 s de validade menos a margem de 30 s: vencido
+    with pytest.raises(TaskMindApiResponseError):
+        client.rank(req)
+    assert [h.get("Authorization") for h in fake.headers if "Authorization" in h] == ["Bearer t1", "Bearer t2"]
+    assert creds._token is None
+
+
+@pytest.mark.parametrize(
+    "answer, error",
+    [
+        ((401, {"error": "invalid_client"}), TaskMindApiResponseError),
+        ((200, {"token_type": "Bearer"}), TaskMindApiResponseError),
+        ((200, b"nao e json"), TaskMindApiResponseError),
+        ((503, {}), TaskMindApiUnavailableError),
+    ],
+)
+def test_token_failures_are_typed_and_do_not_leak_the_body(fake, answer, error):
+    fake.responses = [answer]
+    creds = ClientCredentials(fake.url + "/token", "c", "s", timeout=2)
+    with pytest.raises(error) as exc:
+        creds.token()
+    assert "invalid_client" not in str(exc.value) and getattr(exc.value, "body", "") in ("", None)
+
+
+def test_experimental_rank_uses_the_credentials_from_the_settings(fake):
+    fake.responses = [_token(), (200, _answer(["A"]))]
+    settings = _settings(
+        fake,
+        taskmind_api_epoch=EPOCH,
+        taskmind_api_token_url=fake.url + "/token",
+        taskmind_api_client_id="c",
+        taskmind_api_client_secret="s",
+    )
+    experimental_rank([make_order("A")], 0, settings)
+    assert [r[1] for r in fake.requests] == ["/token", "/api/v1/prioritization/rank"]

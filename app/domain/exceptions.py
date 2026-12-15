@@ -112,3 +112,11 @@ class TooManyRequestsError(TaskMindError):
 
 class SchemaMigrationError(TaskMindError):
     """Banco existente não pôde ser atualizado para o esquema atual sem perder consistência."""
+
+
+class UnauthorizedError(TaskMindError):
+    """Sem token de acesso, ou token inválido (HTTP 401)."""
+
+
+class ForbiddenError(TaskMindError):
+    """Token válido, mas sem permissão para a operação (HTTP 403)."""

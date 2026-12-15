@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -21,6 +21,8 @@ DEFAULT_RETENTION_DAYS = 90  # chaves de idempotência e tentativas repetidas/re
 DEFAULT_TASKMIND_API_URL = "http://localhost:8080"
 DEFAULT_TASKMIND_API_TIMEOUT = 5.0  # segundos
 DEFAULT_TASKMIND_API_EPOCH = "2026-01-01T00:00:00Z"  # instante que corresponde ao minuto 0 do Logistics
+DEFAULT_AUTH_AUDIENCE = "taskmind-logistics"  # "aud" exigido nos tokens da API REST
+DEFAULT_AUTH_WRITE_ROLE = "logistics-operator"  # papel de realm exigido para alterar dados
 _ROOT = Path(__file__).resolve().parent.parent
 
 
@@ -111,7 +113,13 @@ class Settings:
     TASKMIND_LOG_JSON (0/1), TASKMIND_URGENT_WINDOW (minutos), TASKMIND_RETENTION_DAYS e TASKMIND_DOCS_ENABLED
     (0/1, documentação interativa da API; padrão desligada). Integração opcional com a TaskMindAPI:
     TASKMIND_API_ENABLED (padrão desligada), TASKMIND_API_URL, TASKMIND_API_TIMEOUT (segundos) e
-    TASKMIND_API_EPOCH (instante do minuto 0). Valores inválidos levantam ``ConfigurationError`` citando a variável.
+    TASKMIND_API_EPOCH (instante do minuto 0); com TASKMIND_API_TOKEN_URL, TASKMIND_API_CLIENT_ID e
+    TASKMIND_API_CLIENT_SECRET, a chamada vai ao /api/v1 com token (client credentials).
+
+    Segurança da API REST: TASKMIND_AUTH_ISSUER e TASKMIND_AUTH_JWKS_URL ligam a exigência de token (JWT);
+    TASKMIND_AUTH_AUDIENCE e TASKMIND_AUTH_WRITE_ROLE ajustam audiência e papel de escrita. TASKMIND_SERVER_CLOCK=1
+    faz as operações reais usarem o relógio do servidor (minutos desde TASKMIND_API_EPOCH) em vez do enviado.
+    Valores inválidos levantam ``ConfigurationError`` citando a variável.
     """
 
     db_path: Path
@@ -125,6 +133,24 @@ class Settings:
     taskmind_api_epoch: str = DEFAULT_TASKMIND_API_EPOCH
     retention_days: int = DEFAULT_RETENTION_DAYS
     docs_enabled: bool = False
+    server_clock: bool = False
+    auth_issuer: str = ""
+    auth_jwks_url: str = ""
+    auth_audience: str = DEFAULT_AUTH_AUDIENCE
+    auth_write_role: str = DEFAULT_AUTH_WRITE_ROLE
+    taskmind_api_token_url: str = ""
+    taskmind_api_client_id: str = ""
+    taskmind_api_client_secret: str = field(default="", repr=False)  # nunca em log nem em repr
+
+    @property
+    def auth_enabled(self) -> bool:
+        """A API REST exige token (JWT) em toda rota, menos ``/health`` e ``/ready``."""
+        return bool(self.auth_issuer)
+
+    @property
+    def taskmind_api_auth_enabled(self) -> bool:
+        """A integração pede token ao provedor (client credentials) e chama o ``/api/v1``."""
+        return bool(self.taskmind_api_token_url)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "log_level", _parse_log_level("log_level", str(self.log_level)))
@@ -143,6 +169,22 @@ class Settings:
             self, "taskmind_api_timeout", _parse_timeout("taskmind_api_timeout", self.taskmind_api_timeout)
         )
         object.__setattr__(self, "taskmind_api_epoch", _parse_epoch("taskmind_api_epoch", self.taskmind_api_epoch))
+        if not isinstance(self.server_clock, bool):
+            raise ConfigurationError(f"server_clock deve ser booleano (recebido {self.server_clock!r})")
+        if self.auth_issuer or self.auth_jwks_url:
+            object.__setattr__(self, "auth_issuer", _parse_url("TASKMIND_AUTH_ISSUER", self.auth_issuer))
+            object.__setattr__(self, "auth_jwks_url", _parse_url("TASKMIND_AUTH_JWKS_URL", self.auth_jwks_url))
+        for name in ("auth_audience", "auth_write_role"):
+            if not str(getattr(self, name)).strip():
+                raise ConfigurationError(f"{name} não pode ser vazio")
+        if self.taskmind_api_token_url or self.taskmind_api_client_id or self.taskmind_api_client_secret:
+            object.__setattr__(
+                self, "taskmind_api_token_url", _parse_url("TASKMIND_API_TOKEN_URL", self.taskmind_api_token_url)
+            )
+            if not self.taskmind_api_client_id.strip() or not self.taskmind_api_client_secret:
+                raise ConfigurationError(
+                    "TASKMIND_API_CLIENT_ID e TASKMIND_API_CLIENT_SECRET são obrigatórias com TASKMIND_API_TOKEN_URL"
+                )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -168,4 +210,12 @@ class Settings:
             taskmind_api_epoch=_parse_epoch(
                 "TASKMIND_API_EPOCH", env.get("TASKMIND_API_EPOCH", DEFAULT_TASKMIND_API_EPOCH)
             ),
+            server_clock=_parse_bool("TASKMIND_SERVER_CLOCK", env.get("TASKMIND_SERVER_CLOCK", "0")),
+            auth_issuer=env.get("TASKMIND_AUTH_ISSUER", "").strip(),
+            auth_jwks_url=env.get("TASKMIND_AUTH_JWKS_URL", "").strip(),
+            auth_audience=env.get("TASKMIND_AUTH_AUDIENCE", DEFAULT_AUTH_AUDIENCE).strip(),
+            auth_write_role=env.get("TASKMIND_AUTH_WRITE_ROLE", DEFAULT_AUTH_WRITE_ROLE).strip(),
+            taskmind_api_token_url=env.get("TASKMIND_API_TOKEN_URL", "").strip(),
+            taskmind_api_client_id=env.get("TASKMIND_API_CLIENT_ID", "").strip(),
+            taskmind_api_client_secret=env.get("TASKMIND_API_CLIENT_SECRET", ""),
         )

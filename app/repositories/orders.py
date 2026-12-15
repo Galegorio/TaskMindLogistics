@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import DEFAULT_RETENTION_DAYS
+from app.domain.actor import current_actor
 from app.domain.delivery import complete_delivery, fits_capacity, released_by, start_delivery
 from app.domain.exceptions import (
     AlreadyAssignedError,
@@ -111,7 +112,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
     order_id TEXT,
     courier_id TEXT,
     idempotency_key TEXT,
-    details TEXT
+    details TEXT,
+    actor TEXT
 );
 """
 )
@@ -210,6 +212,7 @@ class OrderRepository:
             conn.executescript(_SCHEMA)
             self._migrate_orders_check(conn)
             self._migrate_key_dates(conn)
+            self._migrate_audit_actor(conn)
             conn.executescript(_INDEXES)
         finally:
             conn.close()
@@ -269,6 +272,18 @@ class OrderRepository:
             if "created_at" not in {r["name"] for r in conn.execute("PRAGMA table_info(idempotency_keys)")}:
                 conn.execute("ALTER TABLE idempotency_keys ADD COLUMN created_at TEXT")
                 conn.execute("UPDATE idempotency_keys SET created_at=CURRENT_TIMESTAMP")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+
+    @staticmethod
+    def _migrate_audit_actor(conn: sqlite3.Connection) -> None:
+        """Bancos anteriores à autenticação não registravam quem fez cada mudança (fica nulo nos registros antigos)."""
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if "actor" not in {r["name"] for r in conn.execute("PRAGMA table_info(audit_log)")}:
+                conn.execute("ALTER TABLE audit_log ADD COLUMN actor TEXT")
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
@@ -342,8 +357,8 @@ class OrderRepository:
         details: dict[str, Any] | None = None,
     ) -> None:
         conn.execute(
-            "INSERT INTO audit_log(event, order_id, courier_id, idempotency_key, details) VALUES (?,?,?,?,?)",
-            (event, order_id, courier_id, key, json.dumps(details or {}, ensure_ascii=False)),
+            "INSERT INTO audit_log(event, order_id, courier_id, idempotency_key, details, actor) VALUES (?,?,?,?,?,?)",
+            (event, order_id, courier_id, key, json.dumps(details or {}, ensure_ascii=False), current_actor.get()),
         )
 
     @staticmethod
@@ -507,6 +522,7 @@ class OrderRepository:
                     "courier_id": r["courier_id"],
                     "idempotency_key": r["idempotency_key"],
                     "details": json.loads(r["details"] or "{}"),
+                    "actor": r["actor"],
                 }
                 for r in conn.execute(sql + " ORDER BY id LIMIT ? OFFSET ?", (*args, _sql_limit(limit), offset))
             ]

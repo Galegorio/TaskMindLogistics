@@ -8,6 +8,10 @@ Contratos importantes:
 * ``POST /plan``   -> DRY-RUN: calcula a distribuição, NÃO grava nada (``"dry_run": true``).
 * ``POST /plan/commit`` -> calcula e confirma via ``process_order`` (idempotente, exige ``Idempotency-Key``).
 * ``POST /orders/{id}/start`` e ``/deliver`` -> saída e conclusão da entrega; confirmar o plano só atribui.
+
+Segurança (opcional, ``TASKMIND_AUTH_ISSUER``): token JWT em toda rota menos as sondas; alterar exige papel de
+escrita. Relógio (opcional, ``TASKMIND_SERVER_CLOCK=1``): atribuir, sair, entregar e confirmar o plano usam o
+relógio do servidor, e ``current_time`` no corpo é recusado.
 """
 
 from __future__ import annotations
@@ -15,10 +19,15 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import asdict
+from datetime import datetime
 from typing import Any
 
+from app.auth import TokenVerifier, authorize
 from app.config import Settings
+from app.domain.actor import current_actor
 from app.domain.exceptions import (
     AlreadyAssignedError,
     CapacityExceededError,
@@ -27,12 +36,14 @@ from app.domain.exceptions import (
     DatabaseUnavailableError,
     DuplicateCourierError,
     DuplicateOrderError,
+    ForbiddenError,
     IdempotencyConflictError,
     InvalidTransitionError,
     MapUnavailableError,
     OrderBlockedError,
     TaskMindError,
     TooManyRequestsError,
+    UnauthorizedError,
     UnknownCourierError,
     UnknownDependencyError,
     UnknownLocationError,
@@ -76,6 +87,8 @@ _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (CapacityExceededError, 409),
     (OrderBlockedError, 409),
     (CourierUnavailableError, 409),
+    (UnauthorizedError, 401),
+    (ForbiddenError, 403),
     (TooManyRequestsError, 429),
     (DatabaseUnavailableError, 503),
     (MapUnavailableError, 503),
@@ -135,24 +148,51 @@ class _BodyLimit:
         await self.app(scope, limited_receive, send)
 
 
-def create_app(settings: Settings | None = None) -> Any:
-    """Cria a aplicação FastAPI (importa FastAPI sob demanda)."""
-    from fastapi import Body, FastAPI, Header, Query
+def create_app(settings: Settings | None = None, clock: Callable[[], float] = time.time) -> Any:
+    """Cria a aplicação FastAPI (importa FastAPI sob demanda).
+
+    :param clock: segundos desde 1970 (UTC); dá o "agora" das operações reais com ``TASKMIND_SERVER_CLOCK=1``
+    """
+    from fastapi import Body, Depends, FastAPI, Header, Query, Request
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import JSONResponse
     from starlette.background import BackgroundTask
+    from starlette.concurrency import run_in_threadpool
 
     settings = settings or Settings.from_env()
     configure_logging(settings.log_level, settings.log_json)
     repo = OrderRepository(settings.db_path, settings.retention_days)
     window = settings.urgent_window_minutes
     docs = settings.docs_enabled  # documentação interativa só quando ligada (TASKMIND_DOCS_ENABLED=1)
+    epoch = datetime.fromisoformat(settings.taskmind_api_epoch.replace("Z", "+00:00")).timestamp()
+    dependencies = []
+    if settings.auth_enabled:
+        verifier = TokenVerifier(settings.auth_issuer, settings.auth_jwks_url, settings.auth_audience)
+
+        async def require_token(request: Request) -> None:
+            # a validação pode buscar as chaves do provedor (rede): fora do laço de eventos
+            actor = await run_in_threadpool(
+                authorize,
+                verifier.verify,
+                request.method,
+                request.url.path,
+                request.headers.get("authorization"),
+                settings.auth_write_role,
+            )
+            current_actor.set(actor)  # a rota roda numa cópia deste contexto: a auditoria vê o autor
+
+        # com "from __future__ import annotations" a anotação é texto, e Request só existe neste escopo
+        require_token.__annotations__["request"] = Request
+        dependencies.append(Depends(require_token))
+    else:
+        log.warning("auth_disabled: a API REST aceita requisições sem token (defina TASKMIND_AUTH_ISSUER)")
     app = FastAPI(
         title="TaskMind Logistics",
         version="1.0.0",
         docs_url="/docs" if docs else None,
         redoc_url="/redoc" if docs else None,
         openapi_url="/openapi.json" if docs else None,
+        dependencies=dependencies,
     )
     app.add_middleware(_BodyLimit, limit=MAX_BODY_BYTES)
     app.state.repo = repo
@@ -165,6 +205,16 @@ def create_app(settings: Settings | None = None) -> Any:
             log.error("map_unavailable", exc_info=exc)
             raise MapUnavailableError("mapa indisponível no servidor") from exc
 
+    def operation_time(body: dict, required: bool) -> Any:
+        """O "agora" de uma operação real: o do servidor, com ``TASKMIND_SERVER_CLOCK=1``; senão, o do corpo."""
+        if settings.server_clock:
+            if "current_time" in body:
+                raise ValidationError("current_time não é aceito: o relógio é do servidor (TASKMIND_SERVER_CLOCK=1)")
+            return max(0.0, (clock() - epoch) / 60)
+        if required:
+            return ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        return body.get("current_time")
+
     def require_location(name: str) -> None:
         """Local fora do mapa deixaria o pedido ou o entregador fora de todo plano, sem como corrigir pela API."""
         if name not in graph():
@@ -173,7 +223,7 @@ def create_app(settings: Settings | None = None) -> Any:
     @app.exception_handler(TaskMindError)
     async def _handle(_request: Any, exc: TaskMindError) -> Any:
         status = next(code for cls, code in _HTTP_STATUS if isinstance(exc, cls))
-        headers = {"Retry-After": "1"} if status == 429 else None
+        headers = {"Retry-After": "1"} if status == 429 else {"WWW-Authenticate": "Bearer"} if status == 401 else None
         body = {"error": type(exc).__name__, "message": str(exc)}
         return JSONResponse(status_code=status, content=body, headers=headers)
 
@@ -279,7 +329,7 @@ def create_app(settings: Settings | None = None) -> Any:
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "plano")
-        now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        now = operation_time(body, required=True)
         roads = graph()
 
         def planner(orders: list[Order], couriers: list[Courier]) -> dict[str, Any]:
@@ -296,7 +346,7 @@ def create_app(settings: Settings | None = None) -> Any:
         courier_id = body.get("courier_id")
         if not isinstance(courier_id, str) or not is_valid_unicode(courier_id):
             raise ValidationError("campo 'courier_id' é obrigatório")
-        r = repo.process_order(order_id, courier_id, idempotency_key, body.get("current_time"))
+        r = repo.process_order(order_id, courier_id, idempotency_key, operation_time(body, required=False))
         return _result_body(r)
 
     @app.post("/orders/{order_id:path}/start")
@@ -305,7 +355,7 @@ def create_app(settings: Settings | None = None) -> Any:
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "saída")
-        now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        now = operation_time(body, required=True)
         return _result_body(repo.start_delivery(order_id, now, idempotency_key))
 
     @app.post("/orders/{order_id:path}/deliver")
@@ -314,7 +364,7 @@ def create_app(settings: Settings | None = None) -> Any:
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
         reject_unknown(body, ("current_time",), "entrega")
-        now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
+        now = operation_time(body, required=True)
         r = repo.complete_delivery(order_id, now, idempotency_key)
         return {**_result_body(r), "released": list(r.released)}
 

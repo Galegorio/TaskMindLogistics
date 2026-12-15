@@ -423,6 +423,9 @@ TASKMIND_DOCS_ENABLED=1 uvicorn app.api:create_app --factory
 
 e abra `http://127.0.0.1:8000/docs`.
 
+Em produção, ligue a autenticação (`TASKMIND_AUTH_ISSUER` e `TASKMIND_AUTH_JWKS_URL`) e o relógio do servidor
+(`TASKMIND_SERVER_CLOCK=1`); sem o emissor a API aceita qualquer cliente e registra um aviso ao iniciar.
+
 Limites de entrada da API: corpo de até 1 MB (acima disso, 413); `id` até 100 caracteres, `title` até 200,
 `destination` e `location` até 100, até 100 dependências por pedido; `Idempotency-Key` até 128 caracteres; uma
 simulação por vez por processo (a segunda recebe 429 com `Retry-After`).
@@ -446,6 +449,13 @@ As variáveis de ambiente são lidas em `app/config.py` e validadas durante a in
 | `TASKMIND_API_TIMEOUT` | `5` | Tempo limite por chamada, em segundos. |
 | `TASKMIND_API_EPOCH` | `2026-01-01T00:00:00Z` | Instante que corresponde ao minuto 0 do Logistics. |
 | `TASKMIND_DOCS_ENABLED` | `0` | `1` liga a documentação interativa da API (`/docs`, `/redoc`, `/openapi.json`). Mantenha desligada fora do ambiente local. |
+| `TASKMIND_AUTH_ISSUER` | vazio | Emissor OIDC (ex.: `http://localhost:8180/realms/taskmind`). Definido, a API REST exige token JWT em toda rota, menos `/health` e `/ready`. |
+| `TASKMIND_AUTH_JWKS_URL` | vazio | Endereço das chaves públicas do emissor (`.../protocol/openid-connect/certs`). Obrigatório com o emissor. |
+| `TASKMIND_AUTH_AUDIENCE` | `taskmind-logistics` | Audiência exigida no token. |
+| `TASKMIND_AUTH_WRITE_ROLE` | `logistics-operator` | Papel de realm exigido para alterar dados; ler basta o token. |
+| `TASKMIND_SERVER_CLOCK` | `0` | `1` faz atribuir, sair, entregar e confirmar o plano usarem o relógio do servidor (minutos desde `TASKMIND_API_EPOCH`); `current_time` no corpo dessas operações passa a ser recusado (`422`). `/plan`, `/rank` e `/simulate` continuam aceitando o horário do cliente. |
+| `TASKMIND_API_TOKEN_URL` | vazio | Endpoint de token do Keycloak. Com client id e segredo, a comparação de ranking usa `/api/v1/prioritization/rank` com token (*client credentials*). |
+| `TASKMIND_API_CLIENT_ID` / `TASKMIND_API_CLIENT_SECRET` | vazio | Credenciais do cliente de serviço na TaskMindAPI. O segredo nunca aparece em log. |
 
 A CLI também aceita `--urgent-window`, que sobrepõe o valor definido em `TASKMIND_URGENT_WINDOW`.
 
@@ -457,6 +467,9 @@ Valores inválidos interrompem a inicialização com uma mensagem que identifica
 
 A API é uma interface opcional construída com FastAPI.
 
+Com a autenticação ligada, toda rota menos `/health` e `/ready` exige `Authorization: Bearer <token>` (`401`
+sem token ou com token inválido); requisições que alteram dados exigem o papel de escrita (`403` sem ele).
+
 | Endpoint | Função |
 |---|---|
 | `GET /health` | Liveness: verifica se o processo responde, sem consultar o banco. |
@@ -465,7 +478,7 @@ A API é uma interface opcional construída com FastAPI.
 | `POST /orders/{id}/release` | Devolve à fila um pedido atribuído que ainda não saiu. |
 | `DELETE /orders/{id}/dependencies/{dependência}` | Remove uma dependência antes da atribuição. Uma dependência cancelada bloqueia o pedido até ser removida. |
 | `GET /orders`, `GET /orders/{id}`, `GET /couriers` | Consultam pedidos e entregadores. `GET /orders` aceita `status`, `limit` (até 1000) e `offset`; sem eles, devolve tudo. |
-| `GET /audit` | Trilha de auditoria. Aceita `order_id`, `limit` e `offset`. |
+| `GET /audit` | Trilha de auditoria, com o autor (`actor`, o `sub` do token) de cada mudança. Aceita `order_id`, `limit` e `offset`. |
 | `POST /couriers/{id}/availability` | `{"available_at": 120}` corrige quando o entregador fica livre (ex.: entrega concluída com horário errado). `{"active": false}` o afasta e devolve à fila os pedidos que ainda não saíram, listados em `released`. |
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
 | `POST /plan/commit` | Calcula, confirma e guarda um plano. Exige `Idempotency-Key`; repetir a chave devolve o resultado original. |
@@ -498,6 +511,7 @@ Repetir a mesma chave devolve a resposta original; usá-la em outra operação o
 ## Limitações conhecidas
 
 - **Volume:** dependências ficam em JSON na tabela `orders`; concluir uma entrega percorre os pedidos em aberto. Antes de volumes comerciais, avaliar uma tabela `order_dependencies` indexada.
+- **Autorização:** há um único papel de escrita; ainda não há separação de dados por organização nem papéis por entregador.
 - **Várias empresas:** o SQLite atende desenvolvimento e demonstrações. A migração para PostgreSQL deve ser avaliada quando o modelo multi-tenant estiver definido.
 - **Heurística gulosa:** a distribuição não garante o ótimo global. Em determinados cenários, uma escolha local pode prejudicar uma atribuição posterior. O sistema sinaliza os casos de risco com `late=True`.
 - **Replanejamento:** um entregador ocioso só recebe novos pedidos depois de concluir a carga atual, conforme a simplificação adotada.

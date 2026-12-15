@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from app.config import Settings
 from app.domain.models import Order
-from app.integrations.taskmind.client import TaskMindClient
+from app.integrations.taskmind.client import ClientCredentials, TaskMindClient
 from app.integrations.taskmind.exceptions import TaskMindApiError
 from app.integrations.taskmind.mapper import build_rank_request
 from app.services.prioritization import rank_orders
@@ -70,7 +70,18 @@ def experimental_rank(
     if not settings.taskmind_api_enabled:
         return local, None
     # é só uma comparação: sem repetir, a espera máxima é um tempo limite
-    client = client or TaskMindClient(settings.taskmind_api_url, settings.taskmind_api_timeout, retries=0)
+    if client is None:
+        credentials = None
+        if settings.taskmind_api_auth_enabled:
+            credentials = ClientCredentials(
+                settings.taskmind_api_token_url,
+                settings.taskmind_api_client_id,
+                settings.taskmind_api_client_secret,
+                timeout=settings.taskmind_api_timeout,
+            )
+        client = TaskMindClient(
+            settings.taskmind_api_url, settings.taskmind_api_timeout, retries=0, credentials=credentials
+        )
     try:
         request = build_rank_request(orders, current_time, settings.urgent_window_minutes, settings.taskmind_api_epoch)
         remote = client.rank(request)
