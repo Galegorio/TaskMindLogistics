@@ -546,10 +546,11 @@ class OrderRepository:
 
     def _set_times(self, conn: sqlite3.Connection, order_id: str, **changes: float | None) -> None:
         times = {**self._times(conn, order_id), **changes}
+        values = [None if times[name] is None else float(times[name] or 0) for name in _TIME_COLUMNS]
         conn.execute(
             "INSERT OR REPLACE INTO delivery_times(order_id, assigned_at, estimated_arrival_at, dispatched_at, "
             "delivered_at) VALUES (?,?,?,?,?)",
-            (order_id, *(times[name] for name in _TIME_COLUMNS)),
+            (order_id, *values),  # float: o SQLite não guarda inteiro acima de 64 bits
         )
 
     @staticmethod
@@ -634,7 +635,11 @@ class OrderRepository:
             remaining = tuple(d for d in order.dependencies if d != dependency_id)
             conn.execute("UPDATE orders SET dependencies=? WHERE id=?", (json.dumps(remaining), order_id))
             self._audit(conn, "ORDER_DEPENDENCY_REMOVED", order_id, details={"dependency": dependency_id})
-            return replace(order, dependencies=remaining)
+            updated = replace(order, dependencies=remaining)
+            if order.status is OrderStatus.BLOCKED and not self._pending_dependencies(conn, updated):
+                blocked, updated = updated, with_status(updated, OrderStatus.PENDING)
+                self._change_status(conn, blocked, updated)
+            return updated
 
     # ---------------------------------------------------------------- operações idempotentes
     def _idempotent(
@@ -658,7 +663,8 @@ class OrderRepository:
         if saved is None:
             return None
         data = json.loads(saved["response"])
-        if any(data.get(field) != value for field, value in request.items()):
+        # campo ausente na resposta salva: chave de uma versão que ainda não o guardava
+        if any(data.get(field, value) != value for field, value in request.items()):
             raise IdempotencyConflictError(
                 f"chave {key!r} já usada para {data}; não pode ser reutilizada para {request}"
             )
@@ -759,7 +765,12 @@ class OrderRepository:
             current_time = float(ensure_finite_number(current_time, "current_time", minimum=0))
 
         def operation(conn: sqlite3.Connection) -> ProcessResult:
-            response = {"order_id": order_id, "courier_id": courier_id, "status": OrderStatus.ASSIGNED.value}
+            response = {
+                "order_id": order_id,
+                "courier_id": courier_id,
+                "status": OrderStatus.ASSIGNED.value,
+                "current_time": current_time,
+            }
             if (saved := self._replay(conn, "ORDER_ASSIGN", idempotency_key, response)) is not None:
                 return saved
             self._assign(conn, order_id, courier_id, idempotency_key, current_time)

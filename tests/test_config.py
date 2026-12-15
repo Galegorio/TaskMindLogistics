@@ -96,3 +96,19 @@ def test_retention_days():
     for bad in ("-1", "1.5", "x", "", "999999"):
         with pytest.raises(ConfigurationError, match="TASKMIND_RETENTION_DAYS"):
             Settings.from_env({"TASKMIND_RETENTION_DAYS": bad})
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("TASKMIND_DB_PATH", ""),
+        ("TASKMIND_DATA_DIR", " "),
+        ("TASKMIND_API_URL", "http://host:abc"),
+        ("TASKMIND_API_URL", "http://[::1"),
+        ("TASKMIND_API_URL", "http://a b"),
+        ("TASKMIND_API_EPOCH", "0001-01-01T00:00:00+05:00"),
+    ],
+)
+def test_values_that_would_only_fail_later_are_refused_at_startup(name, value):
+    with pytest.raises(ConfigurationError, match="inválida"):
+        Settings.from_env({name: value})

@@ -13,7 +13,7 @@ from app.domain.models import Courier, Graph, Order
 def _load(path: str | Path) -> Any:
     p = Path(path)
     try:
-        return json.loads(p.read_text(encoding="utf-8"))
+        return json.loads(p.read_text(encoding="utf-8-sig"))  # aceita a marca (BOM) que editores do Windows gravam
     except FileNotFoundError:
         raise ValidationError(f"arquivo não encontrado: {p}") from None
     except UnicodeDecodeError as exc:

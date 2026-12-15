@@ -199,7 +199,10 @@ class _Simulator:
         position: dict[str, tuple[str, float]] = {}
         for oid, a in self.plan.items():
             if self.orders[oid].status is OrderStatus.IN_TRANSIT:
-                position[a.courier_id] = (self.orders[oid].destination, max(a.eta, t))
+                if t > a.eta:  # já devia ter chegado: a previsão passa a ser agora, e o prazo pode ter sido perdido
+                    late = t > self.orders[oid].deadline
+                    self.plan[oid] = a = replace(a, eta=t, late=late, reason=f"ainda em trânsito em t={t:g}")
+                position[a.courier_id] = (self.orders[oid].destination, a.eta)
         for oid, a in self.plan.items():  # o plano guarda a sequência de cada entregador
             o = self.orders[oid]
             if o.status is not OrderStatus.ASSIGNED:

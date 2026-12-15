@@ -438,8 +438,8 @@ A API é uma interface opcional construída com FastAPI.
 | Endpoint | Função |
 |---|---|
 | `GET /health` | Liveness: verifica se o processo responde, sem consultar o banco. |
-| `GET /ready` | Readiness: verifica se o SQLite responde; retorna `503` quando não está disponível. |
-| `POST /orders` | Cadastra um pedido novo (`pending`). O destino precisa existir no mapa e as dependências, já estar cadastradas (`422` caso contrário). |
+| `GET /ready` | Readiness: verifica se o SQLite responde e se o mapa está legível; retorna `503` caso contrário. |
+| `POST /orders` | Cadastra um pedido novo (`pending`). O destino precisa existir no mapa e as dependências, já estar cadastradas (`422` caso contrário). Um ID com barras não pode conter `history`, `times` ou `dependencies`, que fazem parte das rotas, e nenhum ID pode ter `.` ou `..` como trecho. |
 | `POST /orders/{id}/release` | Devolve à fila um pedido atribuído que ainda não saiu. |
 | `DELETE /orders/{id}/dependencies/{dependência}` | Remove uma dependência antes da atribuição. Uma dependência cancelada bloqueia o pedido até ser removida. |
 | `GET /orders`, `GET /orders/{id}`, `GET /couriers` | Consultam pedidos e entregadores. `GET /orders` aceita `status`, `limit` (até 1000) e `offset`; sem eles, devolve tudo. |
@@ -447,7 +447,7 @@ A API é uma interface opcional construída com FastAPI.
 | `POST /couriers/{id}/availability` | `{"available_at": 120}` corrige quando o entregador fica livre (ex.: entrega concluída com horário errado). `{"active": false}` o afasta e devolve à fila os pedidos que ainda não saíram, listados em `released`. |
 | `POST /plan?current_time=` | Calcula uma distribuição em modo *dry-run*, sem persistir atribuições. |
 | `POST /plan/commit` | Calcula, confirma e guarda um plano. Exige `Idempotency-Key`; repetir a chave devolve o resultado original. |
-| `POST /orders/{id}/assign` | Realiza uma atribuição individual idempotente. Exige `Idempotency-Key`. |
+| `POST /orders/{id}/assign` | Realiza uma atribuição individual idempotente; corpo `{"courier_id": "D01"}` (`current_time` opcional). Exige `Idempotency-Key`; repetir a chave com outros dados retorna `409`. |
 | `POST /orders/{id}/start` | Registra a saída para entrega (`assigned → in_transit`); corpo `{"current_time": 100}`. Exige `Idempotency-Key`. |
 | `POST /orders/{id}/deliver` | Confirma a entrega (`in_transit → delivered`); corpo `{"current_time": 120}`. Exige `Idempotency-Key`. |
 | `GET /orders/{id}/history` | Transições do pedido, com instante do registro (`recorded_at`, UTC) e entregador responsável. |

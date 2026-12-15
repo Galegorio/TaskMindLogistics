@@ -370,3 +370,57 @@ def test_listings_can_be_filtered_and_paged(tmp_path):
     assert len(events) > 1 and c.get("/audit?limit=1&offset=1").json() == events[1:2]
     for bad in ("limit=0", "limit=1001", "offset=-1", f"offset={10**30}", "status=x"):
         assert c.get(f"/orders?{bad}").status_code == 422
+
+
+@pytest.mark.parametrize("content", [None, "{", '{"edges": [{"from": "A", "to": "B", "time": -1}]}'])
+def test_missing_or_invalid_map_is_503_without_the_server_path(tmp_path, content):
+    s = Settings(tmp_path / "api.db", tmp_path, "CRITICAL", False, 30)
+    c = TestClient(create_app(s))
+    if content is not None:
+        (tmp_path / "map.json").write_text(content, encoding="utf-8")
+    for r in (c.get("/ready"), c.post("/plan?current_time=1"), c.post("/orders", json=ORDER)):
+        assert r.status_code == 503
+        assert r.json() == {"error": "MapUnavailableError", "message": "mapa indisponível no servidor"}
+    assert c.get("/health").status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/orders/P1/assign", "/orders/P1/start", "/orders/P1/deliver", "/plan/commit"])
+def test_unknown_body_fields_are_rejected(tmp_path, path):
+    c = client(tmp_path)
+    r = c.post(path, json={"curent_time": 5}, headers={"Idempotency-Key": "k"})
+    assert r.status_code == 422 and "você quis dizer 'current_time'?" in r.json()["message"]
+
+
+def test_assign_key_reused_with_another_time_is_a_conflict(tmp_path):
+    c = client(tmp_path)
+
+    def assign(time):
+        body = {"courier_id": "D1", "current_time": time}
+        return c.post("/orders/P1/assign", json=body, headers={"Idempotency-Key": "k"})
+
+    assert assign(10).json()["replayed"] is False
+    assert assign(10).json()["replayed"] is True
+    assert assign(99).status_code == 409
+    # chave gravada antes de o horário fazer parte da resposta salva: continua valendo
+    with sqlite3.connect(tmp_path / "api.db") as conn:
+        conn.execute("UPDATE idempotency_keys SET response=json_remove(response, '$.current_time')")
+    conn.close()
+    assert assign(99).json()["replayed"] is True
+
+
+@pytest.mark.parametrize("order_id", ["q/history", "q/times", "q/dependencies/x"])
+def test_ids_that_clash_with_a_route_are_rejected(tmp_path, order_id):
+    c = client(tmp_path)
+    assert c.post("/orders", json={**ORDER, "id": order_id}).status_code == 422
+    assert c.post("/orders", json={**ORDER, "id": "history"}).status_code == 201
+    assert c.get("/orders/history").json()["id"] == "history"
+
+
+@pytest.mark.parametrize("order_id", [".", "..", "a/../b"])
+def test_ids_that_http_clients_rewrite_are_rejected(tmp_path, order_id):
+    assert client(tmp_path).post("/orders", json={**ORDER, "id": order_id}).status_code == 422
+
+
+def test_plan_with_a_huge_integer_time_is_saved(tmp_path):
+    r = client(tmp_path).post("/plan/commit", json={"current_time": 10**20}, headers={"Idempotency-Key": "k"})
+    assert r.status_code == 200 and r.json()["results"][0]["outcome"] == "assigned"

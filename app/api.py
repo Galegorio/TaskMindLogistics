@@ -4,7 +4,7 @@ Execução:  uvicorn app.api:create_app --factory --reload
 
 Contratos importantes:
 * ``GET /health``  -> liveness: o processo responde (não toca no banco).
-* ``GET /ready``   -> readiness: o banco SQLite responde (503 se não).
+* ``GET /ready``   -> readiness: o banco SQLite responde e o mapa está legível (503 se não).
 * ``POST /plan``   -> DRY-RUN: calcula a distribuição, NÃO grava nada (``"dry_run": true``).
 * ``POST /plan/commit`` -> calcula e confirma via ``process_order`` (idempotente, exige ``Idempotency-Key``).
 * ``POST /orders/{id}/start`` e ``/deliver`` -> saída e conclusão da entrega; confirmar o plano só atribui.
@@ -28,6 +28,7 @@ from app.domain.exceptions import (
     DuplicateOrderError,
     IdempotencyConflictError,
     InvalidTransitionError,
+    MapUnavailableError,
     OrderBlockedError,
     TaskMindError,
     UnknownCourierError,
@@ -36,7 +37,7 @@ from app.domain.exceptions import (
     UnknownOrderError,
     ValidationError,
 )
-from app.domain.models import Courier, Order, OrderStatus
+from app.domain.models import Courier, Graph, Order, OrderStatus, reject_unknown
 from app.domain.validation import ensure_finite_number, is_valid_unicode
 from app.integrations.taskmind import experimental_rank
 from app.logging_config import configure_logging
@@ -49,6 +50,9 @@ from app.services.simulation import SimulationRequest, simulate
 
 MAX_PAGE = 1000  # registros por página nas listagens
 MAX_OFFSET = 1_000_000_000  # cabe com folga no inteiro do SQLite
+
+#: Trechos das rotas de pedidos: num ID com barras, o endereço dele se confundiria com o de outra rota.
+_RESERVED_SEGMENTS = {"history", "times", "dependencies"}
 
 log = logging.getLogger(__name__)
 
@@ -67,6 +71,7 @@ _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (OrderBlockedError, 409),
     (CourierUnavailableError, 409),
     (DatabaseUnavailableError, 503),
+    (MapUnavailableError, 503),
     (ValidationError, 422),
     (TaskMindError, 400),
 ]
@@ -99,8 +104,12 @@ def create_app(settings: Settings | None = None) -> Any:
     app = FastAPI(title="TaskMind Logistics", version="1.0.0")
     app.state.repo = repo
 
-    def graph():
-        return load_graph(settings.data_dir / "map.json")
+    def graph() -> Graph:
+        try:
+            return load_graph(settings.data_dir / "map.json")
+        except (ValidationError, OSError) as exc:  # o motivo (com o caminho do arquivo) fica só no log
+            log.error("map_unavailable", exc_info=exc)
+            raise MapUnavailableError("mapa indisponível no servidor") from exc
 
     def require_location(name: str) -> None:
         """Local fora do mapa deixaria o pedido ou o entregador fora de todo plano, sem como corrigir pela API."""
@@ -131,8 +140,9 @@ def create_app(settings: Settings | None = None) -> Any:
 
     @app.get("/ready")
     def ready() -> dict[str, str]:
-        """Readiness: o banco responde. 503 (DatabaseUnavailableError) caso contrário."""
+        """Readiness: o banco responde e o mapa está legível. 503 caso contrário."""
         repo.ping()
+        graph()
         return {"status": "ready"}
 
     @app.post("/orders", status_code=201)
@@ -140,6 +150,11 @@ def create_app(settings: Settings | None = None) -> Any:
         order = Order.from_dict(body)
         if order.status is not OrderStatus.PENDING:  # os demais estados têm operações próprias, com regras
             raise ValidationError(f"pedido novo {order.id!r} deve nascer 'pending' (recebido {order.status.value!r})")
+        segments = order.id.split("/")
+        if len(segments) > 1 and not _RESERVED_SEGMENTS.isdisjoint(segments):
+            raise ValidationError(f"pedido {order.id!r}: ID com barras não pode ter {sorted(_RESERVED_SEGMENTS)}")
+        if not {".", ".."}.isdisjoint(segments):  # o cliente HTTP resolve esses trechos antes de enviar
+            raise ValidationError(f"pedido {order.id!r}: ID não pode ter '.' nem '..' como trecho")
         require_location(order.destination)
         # Pedidos nunca são excluídos: exigir que as dependências já existam impede também ciclos. Sem isto, um único
         # pedido com dependência inexistente faria toda simulação seguinte ser recusada, sem como corrigir pela API.
@@ -205,6 +220,7 @@ def create_app(settings: Settings | None = None) -> Any:
         """
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        reject_unknown(body, ("current_time",), "plano")
         now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
         roads = graph()
 
@@ -218,6 +234,7 @@ def create_app(settings: Settings | None = None) -> Any:
         """Cabeçalho obrigatório ``Idempotency-Key``; corpo: ``{"courier_id": "D01"}`` (``current_time`` opcional)."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        reject_unknown(body, ("courier_id", "current_time"), "atribuição")
         courier_id = body.get("courier_id")
         if not isinstance(courier_id, str) or not is_valid_unicode(courier_id):
             raise ValidationError("campo 'courier_id' é obrigatório")
@@ -229,6 +246,7 @@ def create_app(settings: Settings | None = None) -> Any:
         """Registra a saída. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 100}``."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        reject_unknown(body, ("current_time",), "saída")
         now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
         return _result_body(repo.start_delivery(order_id, now, idempotency_key))
 
@@ -237,6 +255,7 @@ def create_app(settings: Settings | None = None) -> Any:
         """Confirma a entrega. Cabeçalho ``Idempotency-Key`` obrigatório; corpo: ``{"current_time": 120}``."""
         if not idempotency_key:
             raise ValidationError("cabeçalho Idempotency-Key é obrigatório")
+        reject_unknown(body, ("current_time",), "entrega")
         now = ensure_finite_number(body.get("current_time"), "current_time", minimum=0)
         r = repo.complete_delivery(order_id, now, idempotency_key)
         return {**_result_body(r), "released": list(r.released)}

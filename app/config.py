@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app.domain.exceptions import ConfigurationError, ValidationError
 from app.domain.validation import ensure_finite_number
@@ -54,9 +56,20 @@ def _parse_days(name: str, raw: object) -> int:
     return int(text)
 
 
+def _parse_path(name: str, raw: str | Path) -> Path:
+    if not str(raw).strip():
+        raise ConfigurationError(f"{name} inválida: caminho vazio (remova a variável para usar o padrão)")
+    return Path(raw)
+
+
 def _parse_url(name: str, raw: object) -> str:
     value = str(raw).strip().rstrip("/")
-    if not (value.startswith("http://") or value.startswith("https://")) or "://" not in value or value.endswith("://"):
+    try:
+        url = urlsplit(value)
+        valid = url.scheme in ("http", "https") and bool(url.hostname) and url.port != 0 and not re.search(r"\s", value)
+    except ValueError:  # porta que não é número, IPv6 incompleto
+        valid = False
+    if not valid:
         raise ConfigurationError(f"{name} inválida: {raw!r} (esperado http://host:porta ou https://...)")
     return value
 
@@ -84,7 +97,10 @@ def _parse_epoch(name: str, raw: object) -> str:
         ) from exc
     if parsed.tzinfo is None:
         raise ConfigurationError(f"{name} inválida: {raw!r} (informe o fuso, ex.: Z ou -03:00)")
-    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except OverflowError as exc:
+        raise ConfigurationError(f"{name} inválida: {raw!r} (fora do intervalo de datas)") from exc
 
 
 @dataclass(frozen=True)
@@ -129,8 +145,8 @@ class Settings:
         """Lê as configurações do ambiente (ou de um mapeamento passado, útil em testes)."""
         env = os.environ if env is None else env
         return cls(
-            db_path=Path(env.get("TASKMIND_DB_PATH", _ROOT / "taskmind.db")),
-            data_dir=Path(env.get("TASKMIND_DATA_DIR", _ROOT / "data")),
+            db_path=_parse_path("TASKMIND_DB_PATH", env.get("TASKMIND_DB_PATH", _ROOT / "taskmind.db")),
+            data_dir=_parse_path("TASKMIND_DATA_DIR", env.get("TASKMIND_DATA_DIR", _ROOT / "data")),
             log_level=_parse_log_level("TASKMIND_LOG_LEVEL", env.get("TASKMIND_LOG_LEVEL", "INFO")),
             retention_days=_parse_days(
                 "TASKMIND_RETENTION_DAYS", env.get("TASKMIND_RETENTION_DAYS", DEFAULT_RETENTION_DAYS)

@@ -95,7 +95,7 @@ def _is_text(value: Any) -> bool:
     return isinstance(value, str) and value != "" and value == value.strip() and is_valid_unicode(value)
 
 
-def _reject_unknown(data: Mapping[str, Any], allowed: Iterable[str], ctx: str) -> None:
+def reject_unknown(data: Mapping[str, Any], allowed: Iterable[str], ctx: str) -> None:
     """Rejeita chaves fora de ``allowed``, sugerindo a mais parecida (ex.: 'dependecies' -> 'dependencies')."""
     allowed = sorted(allowed)
     unknown = [k for k in data if k not in allowed]
@@ -170,7 +170,7 @@ class Order:
         if not isinstance(data, Mapping):
             raise ValidationError(f"pedido deve ser um objeto JSON (recebido {type(data).__name__})")
         ctx = f"pedido {data.get('id')!r}"
-        _reject_unknown(data, _ORDER_FIELDS, ctx)
+        reject_unknown(data, _ORDER_FIELDS, ctx)
         obrigatorios = ("id", "title", "priority", "created_at", "deadline", "weight", "destination")
         faltando = [k for k in obrigatorios if k not in data]
         if faltando:
@@ -245,7 +245,7 @@ class Courier:
         if not isinstance(data, Mapping):
             raise ValidationError(f"entregador deve ser um objeto JSON (recebido {type(data).__name__})")
         ctx = f"entregador {data.get('id')!r}"
-        _reject_unknown(data, _COURIER_FIELDS, ctx)
+        reject_unknown(data, _COURIER_FIELDS, ctx)
         faltando = [k for k in ("id", "location", "capacity") if k not in data]
         if faltando:
             raise ValidationError(f"{ctx}: campo(s) ausente(s): {', '.join(faltando)}")
@@ -298,7 +298,7 @@ class Graph:
         """Constrói o grafo a partir de ``{"edges": [{"from","to","time"}], "nodes": [...] (opcional)}``."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"mapa deve ser um objeto JSON (recebido {type(data).__name__})")
-        _reject_unknown(data, ("edges", "nodes"), "mapa")
+        reject_unknown(data, ("edges", "nodes"), "mapa")
         if "edges" not in data:
             raise ValidationError("mapa: campo obrigatório 'edges' ausente")
         if not isinstance(data["edges"], list):
@@ -312,7 +312,7 @@ class Graph:
         for i, edge in enumerate(data["edges"]):
             if not isinstance(edge, Mapping):
                 raise ValidationError(f"aresta #{i}: esperado objeto com 'from', 'to' e 'time' (recebido {edge!r})")
-            _reject_unknown(edge, ("from", "to", "time"), f"aresta #{i}")
+            reject_unknown(edge, ("from", "to", "time"), f"aresta #{i}")
             if not {"from", "to", "time"} <= set(edge):
                 raise ValidationError(f"aresta #{i}: esperado objeto com 'from', 'to' e 'time' (recebido {edge!r})")
             g.add_edge(edge["from"], edge["to"], edge["time"])

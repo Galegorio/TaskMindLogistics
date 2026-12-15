@@ -534,3 +534,15 @@ def test_several_workers_can_create_the_database_at_once(tmp_path):
 
         with ThreadPoolExecutor(8) as pool:
             assert list(pool.map(start, range(8))) == [[]] * 8
+
+
+def test_removing_the_last_pending_dependency_unblocks_the_order(tmp_path):
+    repo = OrderRepository(tmp_path / "r.db")
+    for order in (make_order("A"), make_order("B"), make_order("C", dependencies=("A", "B"))):
+        repo.add_order(order)
+    repo.transition("C", S.BLOCKED)
+    assert repo.remove_dependency("C", "A").status is S.BLOCKED
+    assert repo.remove_dependency("C", "B").status is S.PENDING
+    saved = repo.get_order("C")
+    assert saved.status is S.PENDING and saved.dependencies == ()
+    assert repo.order_history("C")[-1]["to"] == "pending"

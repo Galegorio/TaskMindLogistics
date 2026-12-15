@@ -95,3 +95,21 @@ def test_malformed_json_is_reported_not_raised(tmp_path):
     (data / "orders.json").write_text("{quebrado", encoding="utf-8")
     code, _, err = run_cli([], {"TASKMIND_DATA_DIR": str(data)})
     assert code == 2 and "JSON inválido" in err
+
+
+def test_files_with_bom_and_output_without_unicode(tmp_path):
+    write_data(tmp_path)
+    orders = json.dumps([{**ORDERS[0], "id": "Ω"}], ensure_ascii=False)
+    (tmp_path / "orders.json").write_text(orders, encoding="utf-8-sig")
+    out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+    with contextlib.redirect_stdout(out):
+        previous = os.environ.get("TASKMIND_DATA_DIR")
+        os.environ["TASKMIND_DATA_DIR"] = str(tmp_path)
+        try:
+            assert main([]) == 0
+        finally:
+            os.environ.pop("TASKMIND_DATA_DIR")
+            if previous is not None:
+                os.environ["TASKMIND_DATA_DIR"] = previous
+    out.flush()
+    assert b"\\u03a9" in out.buffer.getvalue()

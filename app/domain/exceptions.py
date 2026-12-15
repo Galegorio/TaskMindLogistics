@@ -102,5 +102,9 @@ class DatabaseUnavailableError(TaskMindError):
     """O banco de dados não respondeu a uma verificação de conectividade."""
 
 
+class MapUnavailableError(TaskMindError):
+    """O mapa do servidor está ausente ou inválido: problema da instalação, não do pedido do cliente."""
+
+
 class SchemaMigrationError(TaskMindError):
     """Banco existente não pôde ser atualizado para o esquema atual sem perder consistência."""

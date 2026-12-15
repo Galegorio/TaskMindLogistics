@@ -443,3 +443,11 @@ def test_delivery_event_reports_unblocked_orders():
     orders = [make_order("P1"), make_order("P2", dependencies=("P1",)), make_order("P3", dependencies=("P1", "P2"))]
     res = simulate(orders, [make_courier("D1")], classic_graph(), [ev("E1", 5, "ORDER_DELIVERED", order_id="P1")])
     assert res.history[-1]["released"] == ["P2"]
+
+
+def test_order_still_in_transit_after_the_deadline_is_at_risk():
+    new = make_order("P2", created_at=80, destination="Z").to_dict()
+    events = [ev("e1", 80, "ORDER_CREATED", order=new), ev("e2", 90, "ORDER_DELIVERED", order_id="P1")]
+    late = simulate([make_order("P1", deadline=50)], [make_courier()], classic_graph(), events[:1])
+    assert late.orders["P1"].status is S.IN_TRANSIT and late.at_risk == ["P1"] and late.plan["P1"].eta == 80
+    assert simulate([make_order("P1", deadline=50)], [make_courier()], classic_graph(), events).at_risk == []

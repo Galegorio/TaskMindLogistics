@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -52,6 +53,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="janela de urgência em minutos (padrão: TASKMIND_URGENT_WINDOW ou 30)",
     )
     args = parser.parse_args(argv)
+    if isinstance(sys.stdout, io.TextIOWrapper):  # no Windows, a saída redirecionada não aceita qualquer caractere
+        sys.stdout.reconfigure(errors="backslashreplace")
     try:
         settings = Settings.from_env()
         configure_logging("WARNING", settings.log_json)
