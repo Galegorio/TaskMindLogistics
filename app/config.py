@@ -108,7 +108,8 @@ class Settings:
     """Configurações da aplicação (validadas na criação).
 
     Variáveis de ambiente: TASKMIND_DB_PATH, TASKMIND_DATA_DIR, TASKMIND_LOG_LEVEL,
-    TASKMIND_LOG_JSON (0/1), TASKMIND_URGENT_WINDOW (minutos) e TASKMIND_RETENTION_DAYS. Integração opcional com a TaskMindAPI:
+    TASKMIND_LOG_JSON (0/1), TASKMIND_URGENT_WINDOW (minutos), TASKMIND_RETENTION_DAYS e TASKMIND_DOCS_ENABLED
+    (0/1, documentação interativa da API; padrão desligada). Integração opcional com a TaskMindAPI:
     TASKMIND_API_ENABLED (padrão desligada), TASKMIND_API_URL, TASKMIND_API_TIMEOUT (segundos) e
     TASKMIND_API_EPOCH (instante do minuto 0). Valores inválidos levantam ``ConfigurationError`` citando a variável.
     """
@@ -123,6 +124,7 @@ class Settings:
     taskmind_api_timeout: float = DEFAULT_TASKMIND_API_TIMEOUT
     taskmind_api_epoch: str = DEFAULT_TASKMIND_API_EPOCH
     retention_days: int = DEFAULT_RETENTION_DAYS
+    docs_enabled: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "log_level", _parse_log_level("log_level", str(self.log_level)))
@@ -132,6 +134,8 @@ class Settings:
         object.__setattr__(self, "retention_days", _parse_days("retention_days", self.retention_days))
         if not isinstance(self.log_json, bool):
             raise ConfigurationError(f"log_json deve ser booleano (recebido {self.log_json!r})")
+        if not isinstance(self.docs_enabled, bool):
+            raise ConfigurationError(f"docs_enabled deve ser booleano (recebido {self.docs_enabled!r})")
         if not isinstance(self.taskmind_api_enabled, bool):
             raise ConfigurationError(f"taskmind_api_enabled deve ser booleano (recebido {self.taskmind_api_enabled!r})")
         object.__setattr__(self, "taskmind_api_url", _parse_url("taskmind_api_url", self.taskmind_api_url))
@@ -155,6 +159,7 @@ class Settings:
             urgent_window_minutes=_parse_window(
                 "TASKMIND_URGENT_WINDOW", env.get("TASKMIND_URGENT_WINDOW", DEFAULT_URGENT_WINDOW)
             ),
+            docs_enabled=_parse_bool("TASKMIND_DOCS_ENABLED", env.get("TASKMIND_DOCS_ENABLED", "0")),
             taskmind_api_enabled=_parse_bool("TASKMIND_API_ENABLED", env.get("TASKMIND_API_ENABLED", "0")),
             taskmind_api_url=_parse_url("TASKMIND_API_URL", env.get("TASKMIND_API_URL", DEFAULT_TASKMIND_API_URL)),
             taskmind_api_timeout=_parse_timeout(

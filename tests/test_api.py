@@ -91,6 +91,14 @@ def test_plan_is_a_dry_run_and_does_not_persist(tmp_path):
     assert c.post("/plan", params={"current_time": "nan"}).status_code == 422
 
 
+def test_plan_preview_refuses_the_negative_time_that_commit_refuses(tmp_path):
+    c = client(tmp_path)
+    preview = c.post("/plan", params={"current_time": -5})
+    commit = c.post("/plan/commit", json={"current_time": -5}, headers={"Idempotency-Key": "k"})
+    assert preview.status_code == commit.status_code == 422
+    assert "current_time" in preview.json()["message"]
+
+
 def test_plan_commit_persists_and_is_idempotent(tmp_path):
     c = client(tmp_path)
     h = {"Idempotency-Key": "plan-1"}
@@ -145,6 +153,17 @@ def test_simulate_validates_the_body(tmp_path):
     assert "fingerprint" in c.post("/simulate", json={"events": [], "start_time": 0}).json()
     for bad in ({"events": "x"}, {"evento": []}, {"events": [{"id": "E1"}]}, {"start_time": "0"}):
         assert c.post("/simulate", json=bad).status_code == 422
+
+
+def test_simulate_refuses_more_events_than_the_limit(tmp_path):
+    from app.services.simulation import MAX_SIMULATION_EVENTS
+
+    c = client(tmp_path)
+    event = {"type": "COURIER_AVAILABLE", "time": 0, "courier_id": "D1"}
+    at_limit = [{**event, "id": f"E{i}"} for i in range(MAX_SIMULATION_EVENTS)]
+    assert c.post("/simulate", json={"events": at_limit}).status_code == 200
+    r = c.post("/simulate", json={"events": [*at_limit, {**event, "id": "extra"}]})
+    assert r.status_code == 422 and str(MAX_SIMULATION_EVENTS) in r.json()["message"]
 
 
 # ----------------------------------------------------------------------------------- regressões
@@ -424,3 +443,73 @@ def test_ids_that_http_clients_rewrite_are_rejected(tmp_path, order_id):
 def test_plan_with_a_huge_integer_time_is_saved(tmp_path):
     r = client(tmp_path).post("/plan/commit", json={"current_time": 10**20}, headers={"Idempotency-Key": "k"})
     assert r.status_code == 200 and r.json()["results"][0]["outcome"] == "assigned"
+
+
+# ----------------------------------------------------------------------------------- limites e exposição
+def test_bodies_above_the_limit_are_refused_with_or_without_content_length(tmp_path):
+    from app.api import MAX_BODY_BYTES
+
+    c = client(tmp_path)
+    big = b'{"id": "' + b"x" * MAX_BODY_BYTES + b'"}'
+    r = c.post("/orders", content=big, headers={"Content-Type": "application/json"})
+    assert r.status_code == 413 and r.json()["error"] == "PayloadTooLarge"
+
+    def chunks():  # sem Content-Length: o corpo chega em partes e é contado
+        for _ in range(3):
+            yield b" " * (MAX_BODY_BYTES // 2)
+
+    r = c.post("/simulate", content=chunks(), headers={"Content-Type": "application/json"})
+    assert r.status_code == 413
+    assert c.post("/simulate", json={"events": []}).status_code == 200
+
+
+def test_interactive_docs_are_off_by_default_and_can_be_enabled(tmp_path):
+    c = client(tmp_path)
+    assert c.get("/docs").status_code == 404 and c.get("/openapi.json").status_code == 404
+    s = Settings(
+        db_path=tmp_path / "docs.db",
+        data_dir=DATA,
+        log_level="WARNING",
+        log_json=False,
+        urgent_window_minutes=30,
+        docs_enabled=True,
+    )
+    docs = TestClient(create_app(s))
+    assert docs.get("/docs").status_code == 200 and docs.get("/openapi.json").status_code == 200
+
+
+def test_only_one_simulation_runs_at_a_time(tmp_path):
+    c = client(tmp_path)
+    slots = c.app.state.simulation_slots
+    assert slots.acquire(blocking=False)  # outra simulação em andamento
+    try:
+        r = c.post("/simulate", json={"events": []})
+        assert r.status_code == 429 and r.headers["Retry-After"] == "1"
+    finally:
+        slots.release()
+    assert c.post("/simulate", json={"events": []}).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("id", "P" * 101), ("title", "t" * 201), ("destination", "B" * 101)],
+)
+def test_order_text_fields_have_length_limits(tmp_path, field, value):
+    r = client(tmp_path).post("/orders", json={**ORDER, "id": "P9", field: value})
+    assert r.status_code == 422 and value not in r.json()["message"]  # o valor não volta na mensagem
+
+
+def test_order_dependencies_are_limited_in_count_and_length(tmp_path):
+    from app.domain.models import MAX_DEPENDENCIES
+
+    c = client(tmp_path)
+    many = [f"D{i}" for i in range(MAX_DEPENDENCIES + 1)]
+    assert c.post("/orders", json={**ORDER, "id": "P9", "dependencies": many}).status_code == 422
+    assert c.post("/orders", json={**ORDER, "id": "P9", "dependencies": ["x" * 101]}).status_code == 422
+    assert c.post("/orders", json={**ORDER, "id": "P9", "dependencies": ["P1"]}).status_code == 201
+
+
+def test_courier_text_fields_have_length_limits(tmp_path):
+    c = client(tmp_path)
+    assert c.post("/couriers", json={"id": "D" * 101, "location": "A", "capacity": 1}).status_code == 422
+    assert c.post("/couriers", json={"id": "D9", "location": "A" * 101, "capacity": 1}).status_code == 422

@@ -71,6 +71,25 @@ _ORDER_FIELDS = (
 _COURIER_FIELDS = ("id", "location", "capacity", "available_at", "active")
 _KEEP: Any = object()
 
+#: Limites de entrada (caracteres). Valem em ``from_dict``, por onde passa toda entrada externa (API, CLI, arquivos e
+#: eventos de simulação). Registros já gravados continuam legíveis mesmo que um limite novo os deixe de fora.
+MAX_ID_LENGTH = 100
+MAX_TITLE_LENGTH = 200
+MAX_LOCATION_LENGTH = 100
+#: Dependências por pedido: cada uma é conferida a cada planejamento, então a lista não pode crescer sem limite.
+MAX_DEPENDENCIES = 100
+
+_ORDER_LIMITS = {"id": MAX_ID_LENGTH, "title": MAX_TITLE_LENGTH, "destination": MAX_LOCATION_LENGTH}
+_COURIER_LIMITS = {"id": MAX_ID_LENGTH, "location": MAX_LOCATION_LENGTH}
+
+
+def _check_lengths(data: Mapping[str, Any], limits: Mapping[str, int], kind: str) -> None:
+    """Recusa texto longo demais sem repetir o valor na mensagem (ele poderia ter megabytes)."""
+    for name, limit in limits.items():
+        value = data.get(name)
+        if isinstance(value, str) and len(value) > limit:
+            raise ValidationError(f"{kind}: '{name}' deve ter até {limit} caracteres (recebido {len(value)})")
+
 
 def _coerce_status(value: Any, ctx: str) -> OrderStatus:
     try:
@@ -169,6 +188,7 @@ class Order:
         """Constrói e valida um pedido a partir de um dicionário JSON (campos desconhecidos são rejeitados)."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"pedido deve ser um objeto JSON (recebido {type(data).__name__})")
+        _check_lengths(data, _ORDER_LIMITS, "pedido")
         ctx = f"pedido {data.get('id')!r}"
         reject_unknown(data, _ORDER_FIELDS, ctx)
         obrigatorios = ("id", "title", "priority", "created_at", "deadline", "weight", "destination")
@@ -178,6 +198,10 @@ class Order:
         deps = data.get("dependencies", [])
         if not isinstance(deps, (list, tuple)):
             raise ValidationError(f"{ctx}: 'dependencies' deve ser uma lista")
+        if len(deps) > MAX_DEPENDENCIES:
+            raise ValidationError(f"{ctx}: no máximo {MAX_DEPENDENCIES} dependências (recebido {len(deps)})")
+        for dep in deps:
+            _check_lengths({"dependência": dep}, {"dependência": MAX_ID_LENGTH}, ctx)
         return cls(
             id=data["id"],
             title=data["title"],
@@ -244,6 +268,7 @@ class Courier:
         """Constrói e valida um entregador a partir de um dicionário JSON (campos desconhecidos são rejeitados)."""
         if not isinstance(data, Mapping):
             raise ValidationError(f"entregador deve ser um objeto JSON (recebido {type(data).__name__})")
+        _check_lengths(data, _COURIER_LIMITS, "entregador")
         ctx = f"entregador {data.get('id')!r}"
         reject_unknown(data, _COURIER_FIELDS, ctx)
         faltando = [k for k in ("id", "location", "capacity") if k not in data]

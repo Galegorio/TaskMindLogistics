@@ -402,9 +402,17 @@ python benchmarks/stress.py
 uvicorn app.api:create_app --factory
 ```
 
-Com o servidor em execução, a documentação interativa fica disponível em:
+A documentação interativa (`/docs`, `/redoc` e `/openapi.json`) fica desligada por padrão. Para usá-la localmente:
 
-`http://127.0.0.1:8000/docs`
+```bash
+TASKMIND_DOCS_ENABLED=1 uvicorn app.api:create_app --factory
+```
+
+e abra `http://127.0.0.1:8000/docs`.
+
+Limites de entrada da API: corpo de até 1 MB (acima disso, 413); `id` até 100 caracteres, `title` até 200,
+`destination` e `location` até 100, até 100 dependências por pedido; `Idempotency-Key` até 128 caracteres; uma
+simulação por vez por processo (a segunda recebe 429 com `Retry-After`).
 
 ---
 
@@ -424,6 +432,7 @@ As variáveis de ambiente são lidas em `app/config.py` e validadas durante a in
 | `TASKMIND_API_URL` | `http://localhost:8080` | Endereço da TaskMindAPI. |
 | `TASKMIND_API_TIMEOUT` | `5` | Tempo limite por chamada, em segundos. |
 | `TASKMIND_API_EPOCH` | `2026-01-01T00:00:00Z` | Instante que corresponde ao minuto 0 do Logistics. |
+| `TASKMIND_DOCS_ENABLED` | `0` | `1` liga a documentação interativa da API (`/docs`, `/redoc`, `/openapi.json`). Mantenha desligada fora do ambiente local. |
 
 A CLI também aceita `--urgent-window`, que sobrepõe o valor definido em `TASKMIND_URGENT_WINDOW`.
 
@@ -452,7 +461,7 @@ A API é uma interface opcional construída com FastAPI.
 | `POST /orders/{id}/deliver` | Confirma a entrega (`in_transit → delivered`); corpo `{"current_time": 120}`. Exige `Idempotency-Key`. |
 | `GET /orders/{id}/history` | Transições do pedido, com instante do registro (`recorded_at`, UTC) e entregador responsável. |
 | `GET /orders/{id}/times` | Horários operacionais em minutos: `assigned_at`, `estimated_arrival_at`, `dispatched_at` e `delivered_at`. |
-| `POST /simulate` | Executa uma simulação com eventos e horário inicial validados. |
+| `POST /simulate` | Executa uma simulação com eventos e horário inicial validados (até 2.000 eventos por requisição). |
 
 ### Planejamento e confirmação
 

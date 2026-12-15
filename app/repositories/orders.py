@@ -146,6 +146,15 @@ Planner = Callable[[list[Order], list[Courier]], dict[str, Any]]
 _LOCK_TIMEOUT = 30.0  # segundos de espera por um banco ocupado
 _PURGE_INTERVAL = 24 * 3600.0  # segundos entre limpezas
 _TIME_COLUMNS = ("assigned_at", "estimated_arrival_at", "dispatched_at", "delivered_at")
+_PLAN_ATTEMPTS = 3  # cálculos fora do lock antes de calcular sob ele (dados mudando durante o cálculo)
+MAX_IDEMPOTENCY_KEY_LENGTH = 128
+
+
+def _require_key(key: Any) -> None:
+    if not isinstance(key, str) or not key.strip():
+        raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
+    if len(key) > MAX_IDEMPOTENCY_KEY_LENGTH:
+        raise ValidationError(f"idempotency_key deve ter até {MAX_IDEMPOTENCY_KEY_LENGTH} caracteres")
 
 
 @dataclass(frozen=True)
@@ -646,8 +655,7 @@ class OrderRepository:
         self, name: str, order_id: str, courier_id: str | None, key: str, operation: Callable[..., ProcessResult]
     ) -> ProcessResult:
         """Executa ``operation(conn)`` numa transação; se falhar, desfaz tudo e audita ``<name>_REJECTED``."""
-        if not isinstance(key, str) or not key.strip():
-            raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
+        _require_key(key)
         try:
             with self._write_txn() as conn:
                 return operation(conn)
@@ -665,9 +673,8 @@ class OrderRepository:
         data = json.loads(saved["response"])
         # campo ausente na resposta salva: chave de uma versão que ainda não o guardava
         if any(data.get(field, value) != value for field, value in request.items()):
-            raise IdempotencyConflictError(
-                f"chave {key!r} já usada para {data}; não pode ser reutilizada para {request}"
-            )
+            # sem os dados da operação anterior: quem reusa a chave não precisa (nem deve) ver o que ela fez
+            raise IdempotencyConflictError(f"chave {key!r} já usada para outra operação; use uma chave nova")
         self._audit(conn, f"{name}_REPLAYED", data["order_id"], data["courier_id"], key)
         released = tuple(data.get("released", ()))
         return ProcessResult(data["order_id"], data["courier_id"], data["status"], replayed=True, released=released)
@@ -786,27 +793,37 @@ class OrderRepository:
         pedidos novos; usá-la com outro ``current_time`` é conflito. Um pedido recusado não impede os demais: o
         desfecho de cada um fica em ``results``. O plano gravado não muda mais; ``plan_id`` cresce a cada plano.
         """
-        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
-            raise ValidationError("idempotency_key é obrigatória e deve ser texto não vazio")
+        _require_key(idempotency_key)
         now = float(ensure_finite_number(current_time, "current_time", minimum=0))
         find = "SELECT * FROM delivery_plans WHERE idempotency_key=?"
-        with self._write_txn() as conn:
-            saved = conn.execute(find, (idempotency_key,)).fetchone()
-            replayed = saved is not None
-            if saved is None:
-                # com o lock de escrita e nada gravado ainda, estas leituras veem exatamente o estado a ser alterado
-                plan = planner(self.list_orders(), self.list_couriers())
-                results = [self._confirm(conn, a, now, idempotency_key) for a in plan["assignments"]]
-                conn.execute(
-                    "INSERT INTO delivery_plans(idempotency_key, planned_for, plan, results) VALUES (?,?,?,?)",
-                    (idempotency_key, now, json.dumps(plan), json.dumps(results)),
-                )
+        # O cálculo (a parte cara) roda FORA da transação de escrita, sobre um retrato consistente; a transação só
+        # confere se o retrato ainda vale e grava. Se os dados mudaram no meio, o plano está velho e é refeito. Na
+        # última tentativa ele é calculado sob o lock, como antes: o progresso fica garantido mesmo sob escrita intensa.
+        for attempt in range(_PLAN_ATTEMPTS + 1):
+            snapshot: tuple[list[Order], list[Courier]] | None = None
+            plan: dict[str, Any] | None = None
+            if attempt < _PLAN_ATTEMPTS and not self._plan_exists(idempotency_key):
+                snapshot = self._read_snapshot()
+                plan = planner(*snapshot)
+            with self._write_txn() as conn:
                 saved = conn.execute(find, (idempotency_key,)).fetchone()
-                self._purge_expired(conn)
-            elif saved["planned_for"] != now:
-                raise IdempotencyConflictError(
-                    f"chave {idempotency_key!r} já usada para um plano em t={saved['planned_for']:g}"
-                )
+                replayed = saved is not None
+                if saved is None:
+                    current = self._snapshot(conn)
+                    if plan is None:
+                        plan = planner(*current)
+                    elif current != snapshot:
+                        continue  # pedidos ou entregadores mudaram durante o cálculo
+                    results = [self._confirm(conn, a, now, idempotency_key) for a in plan["assignments"]]
+                    conn.execute(
+                        "INSERT INTO delivery_plans(idempotency_key, planned_for, plan, results) VALUES (?,?,?,?)",
+                        (idempotency_key, now, json.dumps(plan), json.dumps(results)),
+                    )
+                    saved = conn.execute(find, (idempotency_key,)).fetchone()
+                    self._purge_expired(conn)
+                elif saved["planned_for"] != now:
+                    raise IdempotencyConflictError(f"chave {idempotency_key!r} já usada para outro plano")
+            break
         return {
             "plan_id": saved["id"],
             "created_at": _utc(saved["created_at"]),
@@ -814,6 +831,28 @@ class OrderRepository:
             "plan": json.loads(saved["plan"]),
             "results": json.loads(saved["results"]),
         }
+
+    def _plan_exists(self, key: str) -> bool:
+        """Já há plano com esta chave? Evita calcular à toa um plano que seria só repetido."""
+        conn = self._connect()
+        try:
+            return conn.execute("SELECT 1 FROM delivery_plans WHERE idempotency_key=?", (key,)).fetchone() is not None
+        finally:
+            conn.close()
+
+    def _snapshot(self, conn: sqlite3.Connection) -> tuple[list[Order], list[Courier]]:
+        orders = [self._to_order(r) for r in conn.execute("SELECT * FROM orders ORDER BY rowid")]
+        couriers = [self._to_courier(r) for r in conn.execute("SELECT * FROM couriers ORDER BY rowid")]
+        return orders, couriers
+
+    def _read_snapshot(self) -> tuple[list[Order], list[Courier]]:
+        """Pedidos e entregadores do mesmo instante: as duas leituras numa só transação de leitura (WAL)."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            return self._snapshot(conn)
+        finally:
+            conn.close()
 
     def _confirm(self, conn: sqlite3.Connection, planned: dict[str, Any], now: float, plan_key: str) -> dict[str, Any]:
         """Atribui um item do plano; se for recusado, desfaz só ele. Quem garante a idempotência é o plano gravado."""

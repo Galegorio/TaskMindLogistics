@@ -386,8 +386,62 @@ def test_concurrent_commits_with_the_same_key_create_one_plan(repo):
     plan = planner(("P1", "D1"))
     with ThreadPoolExecutor(8) as pool:
         results = list(pool.map(lambda _: repo.commit_plan(plan, 0, "k"), range(8)))
-    assert [r["replayed"] for r in results].count(False) == 1 and len(plan.calls) == 1
-    assert len({r["plan_id"] for r in results}) == 1
+    # o cálculo roda fora do lock, então chamadas simultâneas podem calcular juntas; só uma grava e atribui
+    assert [r["replayed"] for r in results].count(False) == 1 and 1 <= len(plan.calls) <= 8
+    assert len({r["plan_id"] for r in results}) == 1 and repo.assignments() == {"P1": "D1"}
+
+
+def test_commit_plan_recalculates_when_data_changes_during_the_calculation(repo):
+    """O plano é calculado fora da transação de escrita; se um entregador sai no meio, o plano velho não vale."""
+    seed(repo)
+    seen = []
+
+    def plan(orders, couriers):
+        seen.append(sorted(c.id for c in couriers if c.active))
+        if len(seen) == 1:  # durante o 1º cálculo, D1 é afastado por outra requisição
+            repo.update_courier("D1", active=False)
+        free = [c for c in sorted(couriers, key=lambda c: c.id) if c.active]
+        return {"assignments": [{"order_id": "P1", "courier_id": free[0].id}]}
+
+    result = repo.commit_plan(plan, 0, "k")
+    assert seen == [["D1", "D2"], ["D2"]]
+    assert result["results"][0]["outcome"] == "assigned" and repo.assignments() == {"P1": "D2"}
+
+
+def test_commit_plan_calculates_under_the_lock_when_data_keeps_changing(repo):
+    from app.repositories.orders import _PLAN_ATTEMPTS
+
+    seed(repo)
+    calls = []
+
+    def plan(orders, couriers):
+        calls.append(1)
+        if len(calls) <= _PLAN_ATTEMPTS:  # muda os dados a cada cálculo feito fora do lock
+            repo.update_courier("D2", available_at=len(calls))
+        return {"assignments": [{"order_id": "P1", "courier_id": "D1"}]}
+
+    assert repo.commit_plan(plan, 0, "k")["results"][0]["outcome"] == "assigned"
+    assert len(calls) == _PLAN_ATTEMPTS + 1
+
+
+def test_long_idempotency_keys_are_refused(repo):
+    from app.repositories.orders import MAX_IDEMPOTENCY_KEY_LENGTH
+
+    seed(repo)
+    with pytest.raises(ValidationError, match="128"):
+        repo.process_order("P1", "D1", "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1))
+    with pytest.raises(ValidationError, match="128"):
+        repo.commit_plan(planner(("P1", "D1")), 0, "k" * (MAX_IDEMPOTENCY_KEY_LENGTH + 1))
+    assert repo.process_order("P1", "D1", "k" * MAX_IDEMPOTENCY_KEY_LENGTH).status == "assigned"
+
+
+def test_idempotency_conflict_does_not_reveal_the_previous_operation(repo):
+    seed(repo)
+    repo.add_order(make_order("P2"))
+    repo.process_order("P1", "D1", "k")
+    with pytest.raises(IdempotencyConflictError) as info:
+        repo.process_order("P2", "D2", "k")
+    assert "P1" not in str(info.value) and "D1" not in str(info.value)
 
 
 # ------------------------------------------------------------------ retenção

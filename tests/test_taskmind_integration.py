@@ -62,6 +62,8 @@ def fake():
             raw = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            if 300 <= status < 400:  # redirecionamento de verdade: o cliente teria para onde ir
+                self.send_header("Location", "/outro-destino")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
@@ -183,6 +185,32 @@ def test_response_outside_contract_is_rejected(fake, payload):
     req = build_rank_request([make_order("A")], 0, 30, EPOCH)
     with pytest.raises(TaskMindApiResponseError):
         _client(fake, retries=0).rank(req)
+
+
+def test_error_body_is_read_only_up_to_the_limit(fake, monkeypatch):
+    monkeypatch.setattr("app.integrations.taskmind.client.MAX_ERROR_BODY_BYTES", 10)
+    fake.responses = [(400, {"message": "x" * 1000})]
+    req = build_rank_request([make_order("A")], 0, 30, EPOCH)
+    with pytest.raises(TaskMindApiResponseError) as info:
+        _client(fake).rank(req)
+    assert info.value.status == 400 and len(info.value.body) == 10
+
+
+def test_redirects_are_not_followed(fake):
+    fake.responses = [(302, {})]
+    req = build_rank_request([make_order("A")], 0, 30, EPOCH)
+    with pytest.raises(TaskMindApiResponseError) as info:
+        _client(fake, retries=3).rank(req)
+    assert info.value.status == 302 and len(fake.requests) == 1
+
+
+def test_oversized_response_is_a_contract_error_and_not_retried(fake, monkeypatch):
+    monkeypatch.setattr("app.integrations.taskmind.client.MAX_RESPONSE_BYTES", 16)
+    fake.responses = [(200, _answer(["A"]))]
+    req = build_rank_request([make_order("A")], 0, 30, EPOCH)
+    with pytest.raises(TaskMindApiResponseError, match="maior que 16 bytes"):
+        _client(fake, retries=3).rank(req)
+    assert len(fake.requests) == 1
 
 
 def test_non_utf8_response_is_a_contract_error_and_not_retried(fake):
@@ -368,7 +396,7 @@ def test_broken_http_reply_counts_as_unavailable(monkeypatch, failure):
     def broken(*_args, **_kwargs):
         raise failure
 
-    monkeypatch.setattr("urllib.request.urlopen", broken)
+    monkeypatch.setattr("app.integrations.taskmind.client._urlopen", broken)
     with pytest.raises(TaskMindApiUnavailableError):
         TaskMindClient("http://api", retries=0)._request("GET", "/api/health", None)
 
@@ -380,6 +408,6 @@ def test_comparison_does_not_retry(monkeypatch):
         calls.append(1)
         raise TimeoutError
 
-    monkeypatch.setattr("urllib.request.urlopen", hang)
+    monkeypatch.setattr("app.integrations.taskmind.client._urlopen", hang)
     settings = Settings.from_env({"TASKMIND_API_ENABLED": "1"})
     assert experimental_rank(_orders(), 0, settings)[1] is None and len(calls) == 1

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from dataclasses import asdict
 from typing import Any
 
@@ -31,6 +32,7 @@ from app.domain.exceptions import (
     MapUnavailableError,
     OrderBlockedError,
     TaskMindError,
+    TooManyRequestsError,
     UnknownCourierError,
     UnknownDependencyError,
     UnknownLocationError,
@@ -50,6 +52,10 @@ from app.services.simulation import SimulationRequest, simulate
 
 MAX_PAGE = 1000  # registros por página nas listagens
 MAX_OFFSET = 1_000_000_000  # cabe com folga no inteiro do SQLite
+#: Maior corpo de requisição aceito (bytes). O maior corpo legítimo, uma simulação no teto de eventos, fica bem abaixo.
+MAX_BODY_BYTES = 1024 * 1024
+#: Simulações simultâneas por processo: cada uma pode ocupar a CPU por segundos.
+MAX_CONCURRENT_SIMULATIONS = 1
 
 #: Trechos das rotas de pedidos: num ID com barras, o endereço dele se confundiria com o de outra rota.
 _RESERVED_SEGMENTS = {"history", "times", "dependencies"}
@@ -70,6 +76,7 @@ _HTTP_STATUS: list[tuple[type[Exception], int]] = [
     (CapacityExceededError, 409),
     (OrderBlockedError, 409),
     (CourierUnavailableError, 409),
+    (TooManyRequestsError, 429),
     (DatabaseUnavailableError, 503),
     (MapUnavailableError, 503),
     (ValidationError, 422),
@@ -90,6 +97,44 @@ def _result_body(r: ProcessResult) -> dict[str, Any]:
     return {"order_id": r.order_id, "courier_id": r.courier_id, "status": r.status, "replayed": r.replayed}
 
 
+class _BodyLimit:
+    """Middleware ASGI: recusa com 413 corpos acima de ``limit`` bytes, com ou sem ``Content-Length``.
+
+    Com o cabeçalho, recusa antes de ler; sem ele (envio em partes), conta o que chega e para no limite, sem guardar
+    o resto na memória.
+    """
+
+    def __init__(self, app: Any, limit: int) -> None:
+        self.app = app
+        self.limit = limit
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        from starlette.exceptions import HTTPException
+        from starlette.responses import JSONResponse
+
+        message = f"corpo da requisição maior que {self.limit} bytes"
+        declared = dict(scope["headers"]).get(b"content-length")
+        if declared is not None and declared.isdigit() and int(declared) > self.limit:
+            response = JSONResponse({"error": "PayloadTooLarge", "message": message}, status_code=413)
+            await response(scope, receive, send)
+            return
+        received = 0
+
+        async def limited_receive() -> Any:
+            nonlocal received
+            event = await receive()
+            if event["type"] == "http.request":
+                received += len(event.get("body", b""))
+                if received > self.limit:
+                    raise HTTPException(status_code=413, detail=message)
+            return event
+
+        await self.app(scope, limited_receive, send)
+
+
 def create_app(settings: Settings | None = None) -> Any:
     """Cria a aplicação FastAPI (importa FastAPI sob demanda)."""
     from fastapi import Body, FastAPI, Header, Query
@@ -101,8 +146,17 @@ def create_app(settings: Settings | None = None) -> Any:
     configure_logging(settings.log_level, settings.log_json)
     repo = OrderRepository(settings.db_path, settings.retention_days)
     window = settings.urgent_window_minutes
-    app = FastAPI(title="TaskMind Logistics", version="1.0.0")
+    docs = settings.docs_enabled  # documentação interativa só quando ligada (TASKMIND_DOCS_ENABLED=1)
+    app = FastAPI(
+        title="TaskMind Logistics",
+        version="1.0.0",
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
+    )
+    app.add_middleware(_BodyLimit, limit=MAX_BODY_BYTES)
     app.state.repo = repo
+    app.state.simulation_slots = threading.BoundedSemaphore(MAX_CONCURRENT_SIMULATIONS)
 
     def graph() -> Graph:
         try:
@@ -119,7 +173,9 @@ def create_app(settings: Settings | None = None) -> Any:
     @app.exception_handler(TaskMindError)
     async def _handle(_request: Any, exc: TaskMindError) -> Any:
         status = next(code for cls, code in _HTTP_STATUS if isinstance(exc, cls))
-        return JSONResponse(status_code=status, content={"error": type(exc).__name__, "message": str(exc)})
+        headers = {"Retry-After": "1"} if status == 429 else None
+        body = {"error": type(exc).__name__, "message": str(exc)}
+        return JSONResponse(status_code=status, content=body, headers=headers)
 
     @app.exception_handler(sqlite3.OperationalError)
     async def _handle_database(_request: Any, exc: sqlite3.OperationalError) -> Any:
@@ -209,7 +265,9 @@ def create_app(settings: Settings | None = None) -> Any:
     @app.post("/plan")
     def plan(current_time: float) -> dict:
         """DRY-RUN: calcula a distribuição e devolve o plano, sem gravar nada."""
-        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), current_time, urgent_window=window)
+        # mesma regra do /plan/commit: a prévia não pode aceitar um instante que a confirmação recusaria
+        now = ensure_finite_number(current_time, "current_time", minimum=0)
+        p = assign_orders(repo.list_orders(), repo.list_couriers(), graph(), now, urgent_window=window)
         return {"dry_run": True, **_plan_body(p)}
 
     @app.post("/plan/commit")
@@ -303,7 +361,13 @@ def create_app(settings: Settings | None = None) -> Any:
     def run_simulation(body: dict = Body(...)) -> dict:
         """Corpo: ``{"events": [...], "start_time": 0}``. A estrutura inteira é validada antes de simular."""
         req = SimulationRequest.from_dict(body)
-        result = simulate(repo.list_orders(), repo.list_couriers(), graph(), req.events, req.start_time, window)
+        slots = app.state.simulation_slots
+        if not slots.acquire(blocking=False):
+            raise TooManyRequestsError("há uma simulação em andamento; tente de novo em instantes")
+        try:
+            result = simulate(repo.list_orders(), repo.list_couriers(), graph(), req.events, req.start_time, window)
+        finally:
+            slots.release()
         return {
             "history": result.history,
             "at_risk": result.at_risk,

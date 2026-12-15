@@ -106,5 +106,9 @@ class MapUnavailableError(TaskMindError):
     """O mapa do servidor está ausente ou inválido: problema da instalação, não do pedido do cliente."""
 
 
+class TooManyRequestsError(TaskMindError):
+    """Operação cara já em andamento no limite de concorrência: o cliente deve tentar de novo em instantes."""
+
+
 class SchemaMigrationError(TaskMindError):
     """Banco existente não pôde ser atualizado para o esquema atual sem perder consistência."""

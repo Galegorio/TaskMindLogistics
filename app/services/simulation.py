@@ -46,6 +46,11 @@ from app.services.routing import GraphLike, RouteCache, coerce_graph
 
 log = logging.getLogger(__name__)
 
+#: Teto de eventos por requisição de simulação. Cada evento aplicado replaneja a fila inteira, então o custo cresce
+#: com o quadrado do número de eventos: sem teto, um único corpo ocuparia o servidor por minutos e geraria uma
+#: resposta de centenas de MB. Vale só para a entrada HTTP (``SimulationRequest``); ``simulate`` não tem limite.
+MAX_SIMULATION_EVENTS = 2_000
+
 
 class EventType(str, Enum):
     """Tipos de evento aceitos."""
@@ -373,6 +378,11 @@ class SimulationRequest:
         events = data.get("events", [])
         if not isinstance(events, list):
             raise ValidationError(f"simulação: 'events' deve ser uma lista (recebido {type(events).__name__})")
+        if len(events) > MAX_SIMULATION_EVENTS:
+            raise ValidationError(
+                f"simulação: no máximo {MAX_SIMULATION_EVENTS} eventos por requisição (recebido {len(events)}); "
+                "divida o cenário"
+            )
         start = ensure_finite_number(data.get("start_time", 0), "simulação: 'start_time'")
         parsed: list[Event] = []
         for i, item in enumerate(events):

@@ -24,6 +24,29 @@ from app.integrations.taskmind.models import RankRequest, RankResponse
 
 log = logging.getLogger("taskmind.integration")
 
+#: Maior resposta aceita, em bytes. Um ranking no teto do contrato (``MAX_RANK_TASKS`` ids de até 100 caracteres)
+#: ocupa ~1 MB; acima disto a resposta está errada, e lê-la inteira só consumiria memória.
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+#: Do corpo de uma resposta de erro (4xx) só se guarda o começo: serve para o log, não para processamento.
+MAX_ERROR_BODY_BYTES = 64 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Não segue redirecionamentos: a API não redireciona, e segui-los levaria o pedido a um destino não configurado.
+
+    O 3xx vira ``HTTPError`` e é tratado como resposta fora do contrato.
+    """
+
+    def redirect_request(self, *_args: Any, **_kwargs: Any) -> None:
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _urlopen(req: urllib.request.Request, timeout: float) -> Any:
+    return _OPENER.open(req, timeout=timeout)
+
 
 class TaskMindClient:
     def __init__(
@@ -84,15 +107,15 @@ class TaskMindClient:
                 headers={"Content-Type": "application/json", "Accept": "application/json"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    content = resp.read()
+                with _urlopen(req, timeout=self.timeout) as resp:
+                    content = resp.read(MAX_RESPONSE_BYTES + 1)
             except urllib.error.HTTPError as exc:
                 if exc.code >= 500:
                     exc.close()
                     last = TaskMindApiUnavailableError(f"{method} {path}: HTTP {exc.code}")
                     continue
                 try:
-                    text = exc.read().decode("utf-8", "replace")
+                    text = exc.read(MAX_ERROR_BODY_BYTES).decode("utf-8", "replace")
                 except (OSError, http.client.HTTPException):  # corpo cortado: o status já diz o que importa
                     text = ""
                 raise TaskMindApiResponseError(f"{method} {path}: HTTP {exc.code}", exc.code, text) from exc
@@ -100,6 +123,10 @@ class TaskMindClient:
                 last = TaskMindApiUnavailableError(f"{method} {path}: {exc}")
                 last.__cause__ = exc
                 continue
+            if len(content) > MAX_RESPONSE_BYTES:
+                raise TaskMindApiResponseError(
+                    f"{method} {path}: resposta maior que {MAX_RESPONSE_BYTES} bytes", None, ""
+                )
             try:
                 raw = content.decode("utf-8")
             except UnicodeDecodeError as exc:
